@@ -24,6 +24,16 @@ from navigation_controller import (
 # SIMULATION PARAMETERS
 # ==========================================
 
+NAV_MODE = os.getenv("SAILWINT_NAV_MODE", "CLASSIC").upper()
+if NAV_MODE not in ("CLASSIC", "MPC"):
+    raise ValueError("SAILWINT_NAV_MODE must be CLASSIC or MPC")
+if NAV_MODE == "MPC":
+    from coordinate_transform import LocalCoordinateFrame
+    from mission_planner import MissionConfig
+    from incremental_vessel_controller import IncrementalVesselController
+    from vessel_worker import VesselWorker
+    from predictive_wind_field import get_predicted_wind
+
 SPEED = 2.0
 DT = 1.0
 TURN_GAIN = 0.4
@@ -60,6 +70,10 @@ MODE_GUIDED = 15
 
 current_mode = MODE_HOLD
 armed = False
+worker = None
+frame = None
+mpc_used = False
+mpc_state = None
 
 # ==========================================
 # MAVLINK CONNECTION
@@ -118,8 +132,9 @@ def send_health():
                M.MAV_SYS_STATUS_SENSOR_GPS |
                M.MAV_SYS_STATUS_PREARM_CHECK)
     healthy = sensors if waypoints and not mission_receiver.receiving else sensors & ~M.MAV_SYS_STATUS_PREARM_CHECK
+    battery = int(mpc_state['soc']) if NAV_MODE == 'MPC' and mpc_state else -1
     connection.mav.sys_status_send(sensors, sensors, healthy,
-        0, 65535, -1, -1, 0, 0, 0, 0, 0, 0)
+        0, 65535, -1, battery, 0, 0, 0, 0, 0, 0)
 
 
 print("MAVLink protocol:",
@@ -136,8 +151,12 @@ last_telemetry = 0.0
 last_navigation = time.monotonic()
 
 # Weather worker is independent of navigation and MAVLink sending.
-wind_service = WindService()
-wind_service.start()
+print("NAVIGATION MODE:", NAV_MODE)
+wind_service = WindService() if NAV_MODE == 'CLASSIC' else None
+if wind_service:
+    wind_service.start()
+else:
+    print("MPC: synthetic wind only; single destination; HOLD cancels; RTL unavailable")
 telemetry_logger = TelemetryLogger()
 
 try:
@@ -163,7 +182,7 @@ try:
 
             if message is None:
                 break
-            
+
             message_type = message.get_type()
 
             if message_type in (
@@ -174,7 +193,7 @@ try:
                 "PARAM_REQUEST_READ"
                 ):
                 print("CONTROL RX:", message)
-            
+
             if message_type.startswith("MISSION"):
                 print("MAVLink RX:", message)
 
@@ -207,6 +226,7 @@ try:
             valid_mission = (
                 bool(waypoints) and not mission_receiver.receiving
                 and waypoint_index < len(waypoints)
+                and (NAV_MODE == 'CLASSIC' or (len(waypoints) == 1 and not mpc_used))
             )
             if message_type in ("SET_MODE", "COMMAND_LONG", "COMMAND_INT"):
                 # Ignore commands addressed to another simulated vehicle.
@@ -223,18 +243,18 @@ try:
                 # Support both legacy SET_MODE and command-based mode changes.
                 if message_type == "SET_MODE" or command == mavutil.mavlink.MAV_CMD_DO_SET_MODE:
                     requested = int(message.custom_mode if message_type == "SET_MODE" else message.param2)
-                    if requested == MODE_RTL and armed and not mission_receiver.receiving:
+                    if requested == MODE_RTL and NAV_MODE == "CLASSIC" and armed and not mission_receiver.receiving:
                         # Suspend mission without changing its waypoint index.
                         current_mode = MODE_RTL
                         mission_active = False
                         last_navigation = time.monotonic()
                         result = M.MAV_RESULT_ACCEPTED
                         print("RTL ACCEPTED - RETURNING HOME")
-                    elif requested in (MODE_HOLD, MODE_GUIDED, MODE_AUTO):
+                    elif requested in (MODE_HOLD, MODE_GUIDED, MODE_AUTO) and (NAV_MODE == "CLASSIC" or requested == MODE_HOLD or (requested == MODE_AUTO and (valid_mission or mission_active))):
                         current_mode = requested
                         result = mavutil.mavlink.MAV_RESULT_ACCEPTED
                         # AUTO starts navigation only when armed and a mission exists.
-                        mission_active = current_mode == MODE_AUTO and armed and valid_mission
+                        mission_active = current_mode == MODE_AUTO and armed and (valid_mission or mission_active)
                         if not mission_active:
                             speed = rudder = 0.0
                         last_navigation = time.monotonic()
@@ -244,7 +264,7 @@ try:
 
                 elif command == M.MAV_CMD_NAV_RETURN_TO_LAUNCH:
                     # Explicit RTL command uses the same simulated mode.
-                    if armed and not mission_receiver.receiving:
+                    if NAV_MODE == "CLASSIC" and armed and not mission_receiver.receiving:
                         current_mode = MODE_RTL
                         mission_active = False
                         last_navigation = time.monotonic()
@@ -338,6 +358,9 @@ try:
                 rudder = 0.0
 
                 last_uploaded_mission = uploaded
+                mpc_used = False
+                if NAV_MODE == 'MPC' and len(waypoints) != 1:
+                    print('MPC requires exactly one destination after Home')
 
                 print("\n" + "=" * 60)
                 print("NEW MISSION RECEIVED")
@@ -371,7 +394,7 @@ try:
         if msvcrt.kbhit():
             key = msvcrt.getwch().lower()
             if key == "y" and waypoints and not mission_receiver.receiving:
-                if waypoint_index < len(waypoints):
+                if waypoint_index < len(waypoints) and (NAV_MODE == "CLASSIC" or (len(waypoints) == 1 and not mpc_used)):
                     # Local simulation fallback mirrors the remote start state.
                     armed = True
                     current_mode = MODE_AUTO
@@ -389,7 +412,48 @@ try:
 
         now = time.monotonic()
 
-        if now - last_navigation >= DT / SIMULATION_FACTOR:
+        if NAV_MODE == 'MPC':
+            # Never apply snapshots from a cancelled or replaced mission.
+            if worker is not None and (not mission_active or not armed or mission_receiver.receiving or not mpc_used):
+                if worker.close(timeout=0):
+                    worker = None
+                speed = rudder = 0.0
+            elif worker is not None:
+                mpc_state = worker.get_state()
+                latitude, longitude = frame.local_to_gps(*mpc_state['position'])
+                heading = mpc_state['heading']
+                speed = abs(mpc_state['velocity'])
+                rudder = mpc_state['rudder']
+                status = mpc_state['status']
+                if status in ('SUCCESS', 'FAILED', 'ABORTED'):
+                    if status == 'SUCCESS':
+                        connection.mav.mission_item_reached_send(1)
+                        waypoint_index = len(waypoints)
+                    print('MPC TERMINAL:', status, mpc_state['reason'], mpc_state)
+                    mission_active = armed = False
+                    current_mode = MODE_HOLD
+                    speed = rudder = 0.0
+                    last_telemetry = 0.0
+            elif mission_active and armed and not mpc_used:
+                mpc_used = True
+                try:
+                    frame = LocalCoordinateFrame(latitude, longitude)
+                    goal = frame.gps_to_local(*waypoints[0])
+                    config = MissionConfig(goal=goal)
+                    controller = IncrementalVesselController(config)
+                    controller.heading = heading
+                    worker = VesselWorker(controller, simulation_rate=SIMULATION_FACTOR)
+                    mpc_state = worker.get_state()
+                    worker.command('start_mission')
+                    print('MPC START:', goal, 'deadline:', config.deadline)
+                except Exception as exc:
+                    print('MPC START FAILED:', exc)
+                    mission_active = armed = False
+                    current_mode = MODE_HOLD
+            elif mission_active and mpc_used:
+                mission_active = armed = False
+                current_mode = MODE_HOLD
+        elif now - last_navigation >= DT / SIMULATION_FACTOR:
 
             last_navigation = now
 
@@ -511,7 +575,15 @@ try:
                 mavutil.mavlink.MAV_STATE_ACTIVE if armed else mavutil.mavlink.MAV_STATE_STANDBY
             )
 
-            wind_service.publish(connection.mav)
+            if wind_service:
+                wind_service.publish(connection.mav)
+            elif mpc_state is not None:
+                wind = get_predicted_wind(*mpc_state['position'], mpc_state['time_s'])
+                angle = math.radians(wind['wind_direction_deg'])
+                magnitude = wind['wind_speed_mps']
+                nan = float('nan')
+                connection.mav.wind_cov_send(int(time.time()*1e6), -magnitude*math.cos(angle), -magnitude*math.sin(angle), nan, nan, nan, nan, nan, nan)
+                print(f"MPC SYNTHETIC WIND | {magnitude:.2f} m/s FROM {wind['wind_direction_deg']:.1f} deg | t={mpc_state['time_s']:.1f}s | SOC={mpc_state['soc']:.2f}% | busy={mpc_state['busy']}")
             send_health()
             send_home()
             send_extended_state()
@@ -621,8 +693,12 @@ try:
                 print("Vessel stationary - waiting")
 
             # Record local telemetry without changing navigation or wind publishing.
-            wind_data, wind_status = wind_service.snapshot()
-            telemetry_logger.record(
+            if wind_service:
+                wind_data, wind_status = wind_service.snapshot()
+            else:
+                wind_data = get_predicted_wind(*mpc_state['position'], mpc_state['time_s']) if mpc_state else None
+                wind_status = 'MPC_SYNTHETIC' if mpc_state else 'MPC_WAITING'
+                telemetry_logger.record(
                 wind_data, wind_status, latitude_deg=latitude, longitude_deg=longitude,
                 speed_mps=speed, heading_deg=heading, desired_heading_deg=desired_heading,
                 heading_error_deg=error, rudder_deg=rudder, distance_m=distance,
@@ -639,5 +715,8 @@ except KeyboardInterrupt:
 finally:
 
     telemetry_logger.close()
-    wind_service.close()
+    if worker is not None:
+        worker.close(timeout=0.2)
+    if wind_service:
+        wind_service.close()
     connection.close()
