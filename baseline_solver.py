@@ -1,4 +1,3 @@
-
 """SAILWINT simulation-only direct-route baseline solver."""
 
 import math
@@ -12,6 +11,8 @@ from mission_planner import (
     MissionPlanner,
     SPEEDS
 )
+
+from predictive_wind_field import get_predicted_wind
 
 from mission_data_logger import MissionDataLogger
 
@@ -30,7 +31,8 @@ class DirectRouteController(IncrementalVesselController):
         config,
         reference_speed=CONVENTIONAL_SPEED,
         initial_heading=270.0,
-        disturbed=False
+        disturbed=False,
+        wind=get_predicted_wind
     ):
 
         if (
@@ -45,7 +47,7 @@ class DirectRouteController(IncrementalVesselController):
         super().__init__(
             config=config,
             reserve=0.0,
-            disturbed=disturbed
+            disturbed=disturbed, wind=wind
         )
 
         self.fixed_reference_speed = reference_speed
@@ -57,12 +59,13 @@ class DirectRouteController(IncrementalVesselController):
             return
 
         # No optimization is performed.
-        # Always navigate towards the final destination.
+        # Navigate directly to the next mandatory waypoint.
 
         self.segments = [
             {
                 "start": self.position,
-                "end": self.config.goal,
+                "end": self.config.mandatory_waypoints[self.waypoint_index],
+                "mandatory_arrival": True,
                 "speed": self.fixed_reference_speed
             }
         ]
@@ -154,14 +157,15 @@ def solve_conventional_baseline(
     reference_speed=CONVENTIONAL_SPEED,
     initial_heading=270.0,
     disturbed=False,
-    sample_interval=1.0
+    sample_interval=1.0,
+    wind=get_predicted_wind
 ):
 
     controller = DirectRouteController(
         config=config,
         reference_speed=reference_speed,
         initial_heading=initial_heading,
-        disturbed=disturbed
+        disturbed=disturbed, wind=wind
     )
 
     result = simulate_controller(
@@ -181,7 +185,7 @@ def solve_conventional_baseline(
 
 def optimize_direct_speed(
     config,
-    reserve=300.0
+    reserve=300.0, wind=get_predicted_wind
 ):
 
     if (
@@ -190,7 +194,7 @@ def optimize_direct_speed(
     ):
         raise ValueError("Invalid planning reserve")
 
-    planner = MissionPlanner(config)
+    planner = MissionPlanner(config, wind=wind)
 
     evaluated_candidates = 0
 
@@ -204,24 +208,33 @@ def optimize_direct_speed(
 
             evaluated_candidates += 1
 
-            segment = planner.evaluate_segment(
-                config.start,
-                config.goal,
-                speed,
-                0.0,
-                deadline
-            )
-
-            if segment is None:
-                continue
-
-            if (
-                segment["energy_wh"]
-                > config.battery_capacity
-            ):
-                continue
-
-            feasible.append(segment)
+            points = (config.start,) + config.mandatory_waypoints
+            time = 0.0
+            energy = 0.0
+            legs = []
+            for start, end in zip(points, points[1:]):
+                if start == end:
+                    continue
+                leg = planner.evaluate_segment(
+                    start, end, speed, time, deadline
+                )
+                if leg is None:
+                    break
+                legs.append(leg)
+                time = leg["arrival_time"]
+                energy += leg["energy_wh"]
+                if energy > config.battery_capacity:
+                    break
+            else:
+                if len(config.mandatory_waypoints) == 1 and legs:
+                    feasible.append(legs[0])
+                else:
+                    feasible.append({
+                        "speed": speed,
+                        "energy_wh": energy,
+                        "duration": time,
+                        "segments": legs
+                    })
 
         return feasible
 
@@ -266,13 +279,13 @@ class OptimizedDirectController(DirectRouteController):
         config,
         initial_heading=270.0,
         disturbed=False,
-        reserve=300.0
+        reserve=300.0, wind=get_predicted_wind
     ):
 
         super().__init__(
             config=config,
             initial_heading=initial_heading,
-            disturbed=disturbed
+            disturbed=disturbed, wind=wind
         )
 
         if (
@@ -289,32 +302,20 @@ class OptimizedDirectController(DirectRouteController):
         if self.status != "RUNNING":
             return
 
-        self.optimization = optimize_direct_speed(
-            self.config,
-            reserve=self.reserve
-        )
-
-        self.reserve_released = (
-            self.optimization["reserve_released"]
-        )
+        # Select one cruising speed before departure; retain it at arrivals.
+        if self.optimization is None:
+            self.optimization = optimize_direct_speed(
+                self.config, reserve=self.reserve, wind=self.planner.wind
+            )
+            self.reserve_released = self.optimization["reserve_released"]
 
         segment = self.optimization["optimal_segment"]
-
         if segment is None:
-
-            self.fail(
-                "No feasible direct speed"
-            )
-
+            self.fail("No feasible direct speed")
             return
 
         self.fixed_reference_speed = segment["speed"]
-
-        self.segments = [segment]
-
-        # Optimize once before departure.
-        # No periodic replanning.
-        self.next_replan = math.inf
+        super().replan()
 
 
 def solve_optimized_direct_baseline(
@@ -322,14 +323,15 @@ def solve_optimized_direct_baseline(
     initial_heading=270.0,
     disturbed=False,
     reserve=300.0,
-    sample_interval=1.0
+    sample_interval=1.0,
+    wind=get_predicted_wind
 ):
 
     controller = OptimizedDirectController(
         config=config,
         initial_heading=initial_heading,
         disturbed=disturbed,
-        reserve=reserve
+        reserve=reserve, wind=wind
     )
 
     result = simulate_controller(
@@ -551,6 +553,23 @@ def run_tests():
         )
 
     print("\nALL CONVENTIONAL BASELINE TESTS PASSED")
+
+    config = MissionConfig(
+        goal=(300., 300.),
+        mandatory_waypoints=((100., 0.), (100., 300.), (300., 300.))
+    )
+    for solver in (solve_conventional_baseline, solve_optimized_direct_baseline):
+        result = solver(config)
+        state = result["final_state"]
+        assert state["status"] == "SUCCESS", state
+        assert tuple(a["position"] for a in state["reached_waypoints"]) == config.mandatory_waypoints
+        assert all(a["error_m"] <= 2.0 for a in state["reached_waypoints"])
+        assert state["time_s"] <= config.deadline
+        assert state["energy_wh"] <= config.battery_capacity
+        assert state["solves"] == 0
+        print_summary(result)
+        print(solver.__name__, "MULTI-WAYPOINT: PASSED")
+    print("ALL MULTI-WAYPOINT BASELINE TESTS PASSED")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,3 @@
-
 """SAILWINT simulation-only mission visualization."""
 
 import json
@@ -189,7 +188,7 @@ def save_figure(fig, directory, filename):
     fig.text(
         0.99,
         0.01,
-        "SAILWINT | Synthetic simulation only",
+        "SAILWINT | Numerical simulation only",
         ha="right",
         fontsize=8,
         color="gray"
@@ -241,13 +240,14 @@ def plot_trajectories(data, directory):
     start = config["start"]
     goal = config["goal"]
 
+    points = [start] + list(config.get("mandatory_waypoints") or [goal])
     ax.plot(
-        [start[0] / 1000, goal[0] / 1000],
-        [start[1] / 1000, goal[1] / 1000],
+        [p[0] / 1000 for p in points],
+        [p[1] / 1000 for p in points],
         linestyle="--",
         color="gray",
         linewidth=1.0,
-        label="Geometric direct route"
+        label="Mandatory direct route"
     )
 
     for method in METHODS:
@@ -290,6 +290,10 @@ def plot_trajectories(data, directory):
         label="Destination",
         zorder=6
     )
+
+    for i, point in enumerate(points[1:], 1):
+        ax.scatter(point[0]/1000, point[1]/1000, marker="x", color="black", zorder=8)
+        ax.annotate(f"WP{i}", (point[0]/1000, point[1]/1000), xytext=(5, 8), textcoords="offset points")
 
     # Identify MPC replanning locations.
 

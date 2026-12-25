@@ -1,5 +1,4 @@
 import math
-import msvcrt
 import os
 import time
 from pathlib import Path
@@ -32,7 +31,9 @@ if NAV_MODE == "MPC":
     from mission_planner import MissionConfig
     from incremental_vessel_controller import IncrementalVesselController
     from vessel_worker import VesselWorker
-    from predictive_wind_field import get_predicted_wind
+    from mission_weather_worker import MissionWeatherWorker
+    from mission_weather_manager import validate_forecast_freshness
+    from weather_provider import WeatherProvider
     from mpc_route_transmitter import MPCRouteTransmitter
     from automatic_mission_analysis import AutomaticMissionAnalysis
     from uuid import uuid4
@@ -79,6 +80,14 @@ mpc_used = False
 mpc_state = None
 analysis_service = None
 analysis_context = None
+weather_worker = MissionWeatherWorker() if NAV_MODE == "MPC" else None
+weather_generation = None
+weather_result = None
+weather_config = None
+weather_frame = None
+weather_provider = None
+weather_id = None
+weather_pending = False
 
 route_transmitter = (
     MPCRouteTransmitter()
@@ -135,13 +144,29 @@ def send_version():
         0, 0, 0, 0, [0]*8, [0]*8, [0]*8, 0, 0, 0)
 
 
+def weather_ready():
+    if NAV_MODE != "MPC" or mpc_used:
+        return True
+    if weather_result is None:
+        return False
+    try:
+        if weather_result["mode"] == "LIVE":
+            validate_forecast_freshness(weather_result["forecast_grid"], time.time())
+        return True
+    except ValueError:
+        return False
+
+def weather_notice(text):
+    print(text)
+    connection.mav.statustext_send(M.MAV_SEVERITY_INFO, text.encode("ascii", errors="replace")[:50])
+
 def send_health():
     # Simulated sensors and pre-arm checks; no physical hardware is involved.
     sensors = (M.MAV_SYS_STATUS_SENSOR_3D_GYRO |
                M.MAV_SYS_STATUS_SENSOR_3D_ACCEL |
                M.MAV_SYS_STATUS_SENSOR_GPS |
                M.MAV_SYS_STATUS_PREARM_CHECK)
-    healthy = sensors if waypoints and not mission_receiver.receiving else sensors & ~M.MAV_SYS_STATUS_PREARM_CHECK
+    healthy = sensors if waypoints and not mission_receiver.receiving and weather_ready() else sensors & ~M.MAV_SYS_STATUS_PREARM_CHECK
     battery = int(mpc_state['soc']) if NAV_MODE == 'MPC' and mpc_state else -1
     connection.mav.sys_status_send(sensors, sensors, healthy,
         0, 65535, -1, battery, 0, 0, 0, 0, 0, 0)
@@ -166,7 +191,7 @@ wind_service = WindService() if NAV_MODE == 'CLASSIC' else None
 if wind_service:
     wind_service.start()
 else:
-    print("MPC: synthetic wind only; single destination; HOLD cancels; RTL unavailable")
+    print("MPC: mission weather provider; multiple destinations; HOLD pauses; RTL unavailable")
 telemetry_logger = TelemetryLogger()
 
 try:
@@ -235,6 +260,9 @@ try:
                             send_parameter(name)
                 continue
 
+            if message_type.startswith("MISSION") and (getattr(message, "target_system", 42) not in (0, 42) or getattr(message, "target_component", 1) not in (0, 1)):
+                continue
+
             previous_waypoints = mission_receiver.waypoints
 
             mission_receiver.handle_message(message)
@@ -242,8 +270,8 @@ try:
             # Handle QGC commands without requiring terminal input.
             valid_mission = (
                 bool(waypoints) and not mission_receiver.receiving
-                and waypoint_index < len(waypoints)
-                and (NAV_MODE == 'CLASSIC' or (len(waypoints) == 1 and not mpc_used))
+                and waypoint_index < len(waypoints) and weather_ready()
+                and (NAV_MODE == 'CLASSIC' or (not mpc_used or (worker is not None and mpc_state is not None and mpc_state["status"] in ("IDLE", "RUNNING", "PAUSED"))))
             )
             if message_type in ("SET_MODE", "COMMAND_LONG", "COMMAND_INT"):
                 # Ignore commands addressed to another simulated vehicle.
@@ -272,6 +300,8 @@ try:
                         result = mavutil.mavlink.MAV_RESULT_ACCEPTED
                         # AUTO starts navigation only when armed and a mission exists.
                         mission_active = current_mode == MODE_AUTO and armed and (valid_mission or mission_active)
+                        if NAV_MODE == "MPC" and worker is not None and armed and mpc_used:
+                            worker.command("resume" if mission_active else "pause")
                         if not mission_active:
                             speed = rudder = 0.0
                         last_navigation = time.monotonic()
@@ -309,7 +339,7 @@ try:
                 elif command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
                     if message.param1 == 1 and valid_mission:
                         armed = True
-                        mission_active = current_mode == MODE_AUTO
+                        mission_active = current_mode == MODE_AUTO if NAV_MODE == "CLASSIC" else mission_active
                         last_navigation = time.monotonic()
                         result = mavutil.mavlink.MAV_RESULT_ACCEPTED
                         print("SIMULATED VEHICLE ARMED")
@@ -322,8 +352,19 @@ try:
                     else:
                         result = mavutil.mavlink.MAV_RESULT_DENIED
 
+                elif command == M.MAV_CMD_DO_PAUSE_CONTINUE and NAV_MODE == "MPC":
+                    if armed and worker is not None and mpc_used and message.param1 in (0, 1):
+                        mission_active = bool(message.param1)
+                        current_mode = MODE_AUTO if mission_active else MODE_HOLD
+                        worker.command("resume" if mission_active else "pause")
+                        result = M.MAV_RESULT_ACCEPTED
+                    else:
+                        result = M.MAV_RESULT_DENIED
+
                 elif command == mavutil.mavlink.MAV_CMD_MISSION_START:
                     if valid_mission and armed:
+                        if NAV_MODE == "MPC" and worker is not None and mpc_used:
+                            worker.command("resume")
                         current_mode = MODE_AUTO
                         mission_active = True
                         last_navigation = time.monotonic()
@@ -347,11 +388,10 @@ try:
 
             # Detect a newly completed mission upload
             if (
-                message_type == "MISSION_ITEM_INT"
+                message_type in ("MISSION_ITEM_INT", "MISSION_COUNT", "MISSION_CLEAR_ALL")
                 and not mission_receiver.receiving
                 and mission_receiver.waypoints
                 is not previous_waypoints
-                and mission_receiver.waypoints
             ):
 
                 uploaded = tuple(
@@ -360,7 +400,8 @@ try:
 
                 # QGC/ArduPilot mission item zero is the planned Home.
                 # Update RTL and HOME_POSITION together, without moving the vessel.
-                home_latitude, home_longitude = uploaded[0]
+                if uploaded:
+                    home_latitude, home_longitude = uploaded[0]
                 send_home()
                 print(f"HOME UPDATED FROM QGC: {home_latitude:.7f}, {home_longitude:.7f}")
 
@@ -376,8 +417,13 @@ try:
 
                 last_uploaded_mission = uploaded
                 mpc_used = False
-                if NAV_MODE == 'MPC' and len(waypoints) != 1:
-                    print('MPC requires exactly one destination after Home')
+                mpc_state = None
+                analysis_context = None
+                if weather_worker is not None:
+                    weather_worker.invalidate()
+                    weather_result = weather_provider = None
+                    weather_generation = None
+                    weather_pending = bool(waypoints)
 
                 print("\n" + "=" * 60)
                 print("NEW MISSION RECEIVED")
@@ -390,7 +436,7 @@ try:
                     print(f"WP {i}: {lat}, {lon}")
 
                 # Wait for a remote start command or local simulation fallback.
-                print("Start mission from QGroundControl or press Y.")
+                print("Arm and start mission from QGroundControl.")
                 mission_active = False
                 last_navigation = time.monotonic()
 
@@ -398,6 +444,11 @@ try:
                 message_type == "MISSION_COUNT"
                 and getattr(message, "mission_type", 0) == 0
             ):
+                if weather_worker is not None:
+                    weather_worker.invalidate()
+                    weather_result = weather_provider = None
+                    weather_generation = None
+                    weather_pending = False
                 # Stop and disarm during mission replacement.
                 current_mode = MODE_HOLD
                 armed = False
@@ -408,44 +459,60 @@ try:
         # ==================================
         # 2. NAVIGATION CONTROLLER
         # ==================================
-        if msvcrt.kbhit():
-            key = msvcrt.getwch().lower()
-            if key == "y" and waypoints and not mission_receiver.receiving:
-                if waypoint_index < len(waypoints) and (NAV_MODE == "CLASSIC" or (len(waypoints) == 1 and not mpc_used)):
-                    # Local simulation fallback mirrors the remote start state.
-                    armed = True
-                    current_mode = MODE_AUTO
-                    mission_active = True
-                    last_navigation = time.monotonic()
-                    print("SIMULATED NAVIGATION STARTED")
-
-            elif key == "n":
-                current_mode = MODE_HOLD
-                armed = False
-                mission_active = False
-                speed = 0.0
-                rudder = 0.0
-                print("SIMULATED NAVIGATION STOPPED")
-
         now = time.monotonic()
 
         if NAV_MODE == 'MPC':
+            if weather_pending and not weather_worker.snapshot()["busy"] and worker is None:
+                weather_pending = False
+                try:
+                    weather_frame = LocalCoordinateFrame(latitude, longitude)
+                    points = tuple(weather_frame.gps_to_local(*wp) for wp in waypoints)
+                    weather_config = MissionConfig(goal=points[-1], mandatory_waypoints=points)
+                    weather_id = uuid4().hex
+                    weather_generation = weather_worker.submit(
+                        weather_config, origin_latitude=latitude, origin_longitude=longitude,
+                        cache_filename=f"data/weather/{weather_id}.json")
+                    weather_notice("Mission weather fetching")
+                except Exception as exc:
+                    weather_notice(f"Weather preparation failed: {exc}")
+            if weather_generation is not None and weather_result is None:
+                ws = weather_worker.snapshot()
+                if ws["generation"] == weather_generation:
+                    if ws["status"] == "READY":
+                        weather_result = weather_worker.get_result(weather_generation)
+                        weather_notice("Mission weather ready: " + weather_result["mode"])
+                    elif ws["status"] == "FAILED":
+                        weather_notice("Weather failed; reupload mission")
+                        print(ws["error"])
+                        weather_generation = None
+            if weather_result is not None and not mpc_used and not weather_ready():
+                weather_result = None
+                weather_generation = None
+                weather_pending = bool(waypoints) and not mission_receiver.receiving
+                armed = mission_active = False
+                current_mode = MODE_HOLD
             # Never apply snapshots from a cancelled or replaced mission.
-            if worker is not None and (not mission_active or not armed or mission_receiver.receiving or not mpc_used):
+            if worker is not None and (not armed or mission_receiver.receiving or not mpc_used):
                 if worker.close(timeout=0):
                     worker = None
+                    if mpc_state is not None and mpc_state.get("status") not in ("SUCCESS", "FAILED", "ABORTED"):
+                        mpc_state = dict(mpc_state, status="ABORTED", busy=False)
+                        analysis_context = None
                 speed = rudder = 0.0
             elif worker is not None:
                 mpc_state = worker.get_state()
                 latitude, longitude = frame.local_to_gps(*mpc_state['position'])
                 heading = mpc_state['heading']
-                speed = abs(mpc_state['velocity'])
+                speed = abs(mpc_state['velocity']) if mission_active else 0.0
                 rudder = mpc_state['rudder']
                 status = mpc_state['status']
+                reached = mpc_state.get('waypoint_index', 0)
+                while waypoint_index < min(reached, len(waypoints)):
+                    waypoint_index += 1
+                    connection.mav.mission_item_reached_send(waypoint_index)
+                    print(f'QGC WAYPOINT {waypoint_index} REACHED')
                 if status in ('SUCCESS', 'FAILED', 'ABORTED'):
                     if status == 'SUCCESS':
-                        connection.mav.mission_item_reached_send(1)
-                        waypoint_index = len(waypoints)
 
                         try:
                             completed = worker.get_completed_mission()
@@ -459,10 +526,7 @@ try:
                             if analysis_service is None:
                                 raise RuntimeError("Analysis service unavailable")
 
-                            analysis_service.submit(
-                                executed_mpc=completed,
-                                **analysis_context
-                            )
+                            analysis_service.submit(executed_mpc=completed, **analysis_context)
                             print("AUTOMATIC ANALYSIS QUEUED:", analysis_context["mission_id"])
                         except Exception as exc:
                             print("AUTOMATIC ANALYSIS SUBMISSION FAILED:", exc)
@@ -476,20 +540,35 @@ try:
             elif mission_active and armed and not mpc_used:
                 mpc_used = True
                 try:
-                    frame = LocalCoordinateFrame(latitude, longitude)
-                    goal = frame.gps_to_local(*waypoints[0])
-                    config = MissionConfig(goal=goal)
+                    if weather_result is None:
+                        raise RuntimeError("Mission weather not ready")
+                    frame = weather_frame
+                    config = weather_config
+                    points = config.mandatory_waypoints
+                    weather_provider = weather_result["provider"]
+                    if weather_result["mode"] == "LIVE":
+                        epoch = time.time()
+                        validate_forecast_freshness(weather_result["forecast_grid"], epoch)
+                        weather_provider = WeatherProvider(mode="LIVE", forecast_grid=weather_result["forecast_grid"], mission_start_timestamp=epoch)
+                        weather_provider.validate_mission(config)
+                        weather_result["mission_start_timestamp"] = epoch
+                    import json
+                    weather_path = Path("data/weather") / (weather_id + "_context.json")
+                    weather_path.parent.mkdir(parents=True, exist_ok=True)
+                    weather_path.write_text(json.dumps({"mode": weather_result["mode"], "mission_start_timestamp": weather_result["mission_start_timestamp"], "manual_speed": weather_provider.manual_speed, "manual_direction": weather_provider.manual_direction, "forecast_file": weather_id + ".json" if weather_result["mode"] == "LIVE" else None}, indent=2), encoding="utf-8")
 
                     controller = IncrementalVesselController(
                         config,
                         reserve=300.0,
-                        disturbed=False
+                        disturbed=False,
+                        wind=weather_provider
                     )
 
                     controller.heading = heading
 
                     analysis_context = {
-                        "mission_id": uuid4().hex,
+                        "mission_id": weather_id,
+                        "wind": weather_provider,
                         "config": config,
                         "initial_heading": heading,
                         "disturbed": False,
@@ -513,7 +592,7 @@ try:
                         "ENGINEERING RECORDING ENABLED:",
                         analysis_context["mission_id"]
                     )
-                    print('MPC START:', goal, 'deadline:', config.deadline)
+                    print('MPC START:', points, 'deadline:', config.deadline)
                 except Exception as exc:
                     print('MPC START FAILED:', exc)
                     mission_active = armed = False
@@ -525,7 +604,7 @@ try:
 
             last_navigation = now
 
-            if mission_active or (armed and current_mode == MODE_RTL):
+            if (mission_active and waypoint_index < len(waypoints)) or (armed and current_mode == MODE_RTL):
 
                 # RTL uses the latest uploaded planned Home, also reported to QGC.
                 returning = current_mode == MODE_RTL
@@ -652,15 +731,21 @@ try:
                 mavutil.mavlink.MAV_STATE_ACTIVE if armed else mavutil.mavlink.MAV_STATE_STANDBY
             )
 
+            wind = None
             if wind_service:
                 wind_service.publish(connection.mav)
-            elif mpc_state is not None:
-                wind = get_predicted_wind(*mpc_state['position'], mpc_state['time_s'])
-                angle = math.radians(wind['wind_direction_deg'])
-                magnitude = wind['wind_speed_mps']
-                nan = float('nan')
-                connection.mav.wind_cov_send(int(time.time()*1e6), -magnitude*math.cos(angle), -magnitude*math.sin(angle), nan, nan, nan, nan, nan, nan)
-                print(f"MPC SYNTHETIC WIND | {magnitude:.2f} m/s FROM {wind['wind_direction_deg']:.1f} deg | t={mpc_state['time_s']:.1f}s | SOC={mpc_state['soc']:.2f}% | busy={mpc_state['busy']}")
+            elif weather_provider is not None and mpc_state is not None:
+                try:
+                    wind = weather_provider(*mpc_state['position'], mpc_state['time_s'])
+                except ValueError as exc:
+                    weather_notice(f'Weather unavailable: {exc}')
+                    wind = None
+                if wind is not None:
+                    angle = math.radians(wind['wind_direction_deg'])
+                    magnitude = wind['wind_speed_mps']
+                    nan = float('nan')
+                    connection.mav.wind_cov_send(int(time.time()*1e6), -magnitude*math.cos(angle), -magnitude*math.sin(angle), nan, nan, nan, nan, nan, nan)
+                    print(f"MPC {weather_provider.mode} WIND | {magnitude:.2f} m/s FROM {wind['wind_direction_deg']:.1f} deg | t={mpc_state['time_s']:.1f}s | SOC={mpc_state['soc']:.2f}% | busy={mpc_state['busy']}")
             send_health()
             send_home()
             send_extended_state()
@@ -728,7 +813,7 @@ try:
 
             # Reset target fields when stationary; do not log an old target.
             distance = desired_heading = error = None
-            if mission_active or (armed and current_mode == MODE_RTL):
+            if (mission_active and waypoint_index < len(waypoints)) or (armed and current_mode == MODE_RTL):
 
                 # RTL uses the latest uploaded planned Home, also reported to QGC.
                 returning = current_mode == MODE_RTL
@@ -773,8 +858,8 @@ try:
             if wind_service:
                 wind_data, wind_status = wind_service.snapshot()
             else:
-                wind_data = get_predicted_wind(*mpc_state['position'], mpc_state['time_s']) if mpc_state else None
-                wind_status = 'MPC_SYNTHETIC' if mpc_state else 'MPC_WAITING'
+                wind_data = wind
+                wind_status = 'MPC_' + weather_provider.mode if wind_data else 'MPC_WAITING'
                 telemetry_logger.record(
                 wind_data, wind_status, latitude_deg=latitude, longitude_deg=longitude,
                 speed_mps=speed, heading_deg=heading, desired_heading_deg=desired_heading,
@@ -798,6 +883,9 @@ finally:
 
     if worker is not None:
         worker.close(timeout=0.2)
+
+    if weather_worker is not None:
+        weather_worker.shutdown()
 
     if wind_service:
         wind_service.close()

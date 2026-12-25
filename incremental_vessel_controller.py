@@ -8,6 +8,8 @@ from speed_controller import PISpeedController
 from navigation_controller import calculate_rudder, WAYPOINT_RADIUS
 from energy_model import BatteryEnergyModel, calculate_electrical_power
 from terminal_approach import calculate_approach_speed
+from multi_waypoint_planner import MultiWaypointPlanner
+from predictive_wind_field import get_predicted_wind
 
 DT = 0.1
 REPLAN_INTERVAL = 600.0
@@ -15,11 +17,26 @@ GOAL_RADIUS = 2.0
 TURN_GAIN = 0.4
 
 class IncrementalVesselController:
-    def __init__(self, config, reserve=300.0, disturbed=False):
+    def __init__(
+    self,
+    config,
+    reserve=300.0,
+    disturbed=False,
+    wind=get_predicted_wind
+):
         if not math.isfinite(reserve) or not 0 <= reserve < config.deadline:
             raise ValueError('Invalid reserve')
         self.config = config
-        self.planner = MissionPlanner(config)
+        self.multi_waypoint = len(config.mandatory_waypoints) > 1
+        self.waypoint_index = 0
+        self.reached_waypoints = []
+        if not callable(wind):
+             raise ValueError("Wind provider must be callable")
+        self.planner = (
+            MultiWaypointPlanner(config, wind=wind)
+            if self.multi_waypoint
+            else MissionPlanner(config, wind=wind)
+            )
         self.reserve = reserve
         self.disturbed = disturbed
         self.status = 'IDLE'
@@ -36,15 +53,50 @@ class IncrementalVesselController:
         self.reserve_released = False
         self.electrical_power = 0.0
         self.peak_electrical_power = 0.0
+    def update_waypoint_progress(self):
+
+        points = self.config.mandatory_waypoints
+
+        while self.waypoint_index < len(points):
+
+            target = points[self.waypoint_index]
+            error = math.dist(self.position, target)
+
+            if error > GOAL_RADIUS:
+                break
+
+            self.reached_waypoints.append({
+                "index": self.waypoint_index,
+                "position": target,
+                "actual_position": self.position,
+                "time_s": self.time,
+                "energy_wh": self.battery.energy_consumed_wh,
+                "error_m": error
+            })
+
+            self.waypoint_index += 1
+
+            # Force replanning for the remaining mission.
+            self.next_replan = self.time
+
+        if self.waypoint_index == len(points):
+            self.status = "SUCCESS"
+
 
     def start_mission(self):
-        if self.status != 'IDLE':
-            raise RuntimeError('Create a new controller for a new mission')
-        self.status = 'RUNNING'
-        if math.dist(self.position, self.config.goal) <= GOAL_RADIUS:
-            self.status = 'SUCCESS'
-        else:
+
+        if self.status != "IDLE":
+            raise RuntimeError(
+                "Create a new controller for a new mission"
+            )
+
+        self.status = "RUNNING"
+
+        self.update_waypoint_progress()
+
+        if self.status == "RUNNING":
             self.replan()
+
         return self.get_state()
 
     def pause(self):
@@ -63,20 +115,59 @@ class IncrementalVesselController:
         self.thrust = self.rudder = 0.0
 
     def replan(self):
-        if self.status != 'RUNNING': return
-        deadline = self.config.deadline
-        if not self.reserve_released: deadline -= self.reserve
-        self.solves += 1
-        plan = self.planner.solve(self.position, self.time, self.battery.remaining_energy_wh, self.segments, deadline)
-        if plan is None and deadline < self.config.deadline:
-            self.reserve_released = True
-            self.solves += 1
-            plan = self.planner.solve(self.position, self.time, self.battery.remaining_energy_wh, self.segments)
-        if not plan or not plan['segments']:
-            self.fail('No feasible remaining plan')
+
+        if self.status != "RUNNING":
             return
-        self.segments = list(plan['segments'])
-        self.next_replan = self.time + REPLAN_INTERVAL
+
+        deadline = self.config.deadline
+
+        if not self.reserve_released:
+            deadline -= self.reserve
+
+        def solve_remaining(limit):
+
+            self.solves += 1
+
+            if self.multi_waypoint:
+
+                return self.planner.solve(
+                    position=self.position,
+                    current_time=self.time,
+                    remaining_energy=(
+                        self.battery.remaining_energy_wh
+                    ),
+                    waypoint_index=self.waypoint_index,
+                    deadline=limit
+                )
+
+            return self.planner.solve(
+                self.position,
+                self.time,
+                self.battery.remaining_energy_wh,
+                self.segments,
+                limit
+            )
+
+        plan = solve_remaining(deadline)
+
+        if plan is None and deadline < self.config.deadline:
+
+            self.reserve_released = True
+
+            plan = solve_remaining(
+                self.config.deadline
+            )
+
+        if not plan or not plan["segments"]:
+
+            self.fail("No feasible remaining plan")
+            return
+
+        self.segments = list(plan["segments"])
+
+        self.next_replan = (
+            self.time + REPLAN_INTERVAL
+        )
 
     def step(self):
         if self.status != 'RUNNING': return self.get_state()
@@ -84,7 +175,24 @@ class IncrementalVesselController:
         if self.time >= c.deadline - 1e-8:
             self.fail('Deadline reached')
             return self.get_state()
-        while self.segments and self.segments[0]['end'] != c.goal and math.dist(self.position, self.segments[0]['end']) <= WAYPOINT_RADIUS:
+        while self.segments:
+
+            segment = self.segments[0]
+
+            mandatory = segment.get(
+                "mandatory_arrival",
+                segment["end"] == c.goal
+            )
+
+            if mandatory:
+                break
+
+            if math.dist(
+                self.position,
+                segment["end"]
+            ) > WAYPOINT_RADIUS:
+                break
+
             self.segments.pop(0)
         if not self.segments or self.time >= self.next_replan - 1e-8:
             self.replan()
@@ -95,12 +203,16 @@ class IncrementalVesselController:
         _, rudder = calculate_rudder(self.heading, desired)
         reference = self.segments[0]['speed']
 
-        # Reduce speed during the final destination approach.
+        # Reduce speed during each mandatory waypoint approach.
         # Shared by conventional, optimized direct and MPC.
-        if target == c.goal:
+        if self.segments[0].get(
+            "mandatory_arrival",
+            target == c.goal
+        ):
+
             remaining_distance = math.dist(
                 self.position,
-                c.goal
+                target
             )
 
             reference = calculate_approach_speed(
@@ -133,8 +245,13 @@ class IncrementalVesselController:
         self.time = round(self.time+dt,9)
         self.velocity,self.heading = velocity,heading
         self.thrust,self.rudder,self.reference = thrust,rudder,reference
-        if math.dist(self.position,c.goal)<=GOAL_RADIUS: self.status='SUCCESS'
-        elif self.time>=c.deadline-1e-8: self.fail('Deadline reached')
+        self.update_waypoint_progress()
+
+        if (
+            self.status == "RUNNING"
+            and self.time >= c.deadline - 1e-8
+        ):
+            self.fail("Deadline reached")
         return self.get_state()
 
 
@@ -160,6 +277,11 @@ class IncrementalVesselController:
             ),
             solves=self.solves,
             reserve_released=self.reserve_released,
+            waypoint_index=self.waypoint_index,
+            waypoint_count=len(self.config.mandatory_waypoints),
+            reached_waypoints=tuple(
+                dict(item) for item in self.reached_waypoints
+            ),
             targets=tuple(
                 s['end'] for s in self.segments
             )

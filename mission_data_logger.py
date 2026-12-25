@@ -2,6 +2,7 @@
 """SAILWINT simulation-only engineering mission logger."""
 
 import csv
+import json
 import math
 from pathlib import Path
 
@@ -34,7 +35,8 @@ class MissionDataLogger:
         "wind_speed_mps",
         "wind_direction_deg",
         "mpc_solves",
-        "reserve_released"
+        "reserve_released",
+        "waypoint_index", "waypoint_count", "reached_waypoints_json"
     )
 
     def __init__(self, sample_interval=1.0):
@@ -78,6 +80,7 @@ class MissionDataLogger:
                 elapsed < self.sample_interval - 1e-8
                 and not status_changed
                 and not replanned
+                and state.get("waypoint_index", 0) == previous.get("waypoint_index", 0)
                 and not force
             ):
                 return False
@@ -107,7 +110,10 @@ class MissionDataLogger:
             "wind_direction_deg":
                 wind.get("wind_direction_deg"),
             "mpc_solves": state["solves"],
-            "reserve_released": state["reserve_released"]
+            "reserve_released": state["reserve_released"],
+            "waypoint_index": state.get("waypoint_index", 0),
+            "waypoint_count": state.get("waypoint_count", 0),
+            "reached_waypoints_json": json.dumps(state.get("reached_waypoints", ()), allow_nan=False)
         }
 
         if self.rows and row == self.rows[-1]:
@@ -207,5 +213,9 @@ class MissionDataLogger:
                 final["mpc_solves"],
             "reserve_released":
                 final["reserve_released"],
-            "samples": len(self.rows)
+            "samples": len(self.rows),
+            "waypoint_index": final["waypoint_index"],
+            "waypoint_count": final["waypoint_count"],
+            "reached_waypoints_json": final["reached_waypoints_json"]
         }
+

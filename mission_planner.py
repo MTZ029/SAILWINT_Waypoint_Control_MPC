@@ -18,6 +18,7 @@ class MissionConfig:
     max_thrust: float = 250.0
     efficiency: float = 0.524875
     auxiliary_power: float = 15.0
+    mandatory_waypoints: tuple = ()
 
     def __post_init__(self):
         for p in (self.start, self.goal):
@@ -33,6 +34,37 @@ class MissionConfig:
             raise ValueError('Invalid sample count')
         if math.dist(self.start, self.goal) > 10000:
             raise ValueError('Initial simulation supports distances up to 10 km')
+                # Validate ordered mandatory waypoints.
+        points = self.mandatory_waypoints or (self.goal,)
+
+        for point in points:
+            if len(point) != 2 or not all(
+                math.isfinite(v) for v in point
+            ):
+                raise ValueError("Invalid mandatory waypoint")
+
+        if points[-1] != self.goal:
+            raise ValueError(
+                "Last mandatory waypoint must equal goal"
+            )
+
+        route = (self.start,) + tuple(points)
+
+        total_distance = sum(
+            math.dist(a, b)
+            for a, b in zip(route, route[1:])
+        )
+
+        if total_distance > 10000:
+            raise ValueError(
+                "Mission distance exceeds 10 km"
+            )
+
+        object.__setattr__(
+            self,
+            "mandatory_waypoints",
+            tuple(points)
+        )
 
 class MissionPlanner:
     def __init__(self, config, wind=get_predicted_wind):

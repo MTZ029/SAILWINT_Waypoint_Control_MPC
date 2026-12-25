@@ -1,10 +1,10 @@
-
 """SAILWINT automatic mission performance PDF report.
 
 Simulation only. Not intended for physical vessel navigation.
 """
 
 import math
+import json
 import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,7 +189,7 @@ def new_page(title, page_number):
 
     fig.text(
         0.065, 0.028,
-        "SYNTHETIC SIMULATION ONLY",
+        "NUMERICAL SIMULATION ONLY",
         fontsize=7.5,
         color=GRAY
     )
@@ -288,10 +288,8 @@ def page_executive_summary(pdf, data):
         data, "OPTIMIZED_DIRECT", "MPC"
     )
 
-    distance = math.dist(
-        config["start"],
-        config["goal"]
-    ) / 1000
+    points = [config["start"]] + list(config.get("mandatory_waypoints") or [config["goal"]])
+    distance = sum(math.dist(a, b) for a, b in zip(points, points[1:])) / 1000
 
     fig.text(
         0.065, 0.855,
@@ -340,7 +338,7 @@ def page_executive_summary(pdf, data):
     section_heading(fig, "Mission overview", 0.425)
 
     overview = (
-        f"Geometric distance: {distance:.3f} km\n"
+        f"Mandatory route distance: {distance:.3f} km\n"
         f"Mission deadline: "
         f'{config["deadline"] / 60:.2f} min\n'
         f'MPC status: {mpc["status"]}\n'
@@ -365,7 +363,7 @@ def page_executive_summary(pdf, data):
         "Energy savings are reported only for comparable "
         "completed missions. Lower energy consumption may "
         "require additional travel time or distance. "
-        "The results apply to the configured synthetic "
+        "The results apply to the configured numerical "
         "simulation and are not physical vessel measurements.",
         0.065, 0.195
     )
@@ -440,7 +438,9 @@ def page_configuration(pdf, data):
          str(metadata["disturbed"])),
 
         ("MPC data source",
-         str(metadata["mpc_source"]))
+         str(metadata["mpc_source"])),
+        ("Weather mode", metadata.get("weather", {}).get("mode", "SIMULATED")),
+        ("Forecast mission start (UTC)", datetime.fromtimestamp(metadata["weather"]["mission_start_timestamp"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if metadata.get("weather", {}).get("mode") == "LIVE" else "N/A")
     ]
 
     ax = fig.add_axes(
@@ -916,7 +916,7 @@ def page_conclusions(pdf, data):
     )
 
     limitations = (
-        "- Synthetic wind field and idealized predictions.\n"
+        "- Modelled wind conditions, not onboard measurements.\n"
         "- Provisional vessel mass and resistance parameters.\n"
         "- Simplified aerodynamic drag and propulsion model.\n"
         "- Constant propulsion efficiency approximation.\n"
@@ -953,11 +953,35 @@ def page_conclusions(pdf, data):
 # 10. AUTOMATIC PDF GENERATION
 # ============================================================
 
+def waypoint_pages(pdf, data):
+    points = data["metadata"]["mission_config"].get("mandatory_waypoints") or []
+    for offset in range(0, len(points), 12):
+        fig = new_page("Mandatory Waypoint Arrivals", 10 + offset // 12)
+        rows = []
+        for i, point in enumerate(points[offset:offset+12], offset):
+            for method in METHODS:
+                raw = data["summary"].loc[method].get("reached_waypoints_json", "[]")
+                events = json.loads(raw) if isinstance(raw, str) else []
+                event = next((e for e in events if e["index"] == i), None)
+                rows.append([str(i+1), method, f"{point[0]:.1f}, {point[1]:.1f}",
+                    number(event["time_s"]/60) if event else "Not reached",
+                    number(event["energy_wh"], 3) if event else "N/A",
+                    number(event["error_m"], 3) if event else "N/A"])
+        ax = fig.add_axes([.065,.12,.87,.73]); ax.axis("off")
+        table = ax.table(cellText=rows, colLabels=["WP", "Method", "East, north (m)", "Time (min)", "Energy (Wh)", "Error (m)"], cellLoc="center", bbox=[0,0,1,1])
+        style_table(table, fontsize=8)
+        save_page(pdf, fig)
+
+
 def generate_report(directory):
 
     directory = Path(directory)
 
     data = load_mission_data(directory)
+
+    global TOTAL_PAGES
+    points = data["metadata"]["mission_config"].get("mandatory_waypoints") or []
+    TOTAL_PAGES = 9 + (math.ceil(len(points)/12) if len(points)>1 else 0)
 
     # Regenerate graphs to ensure that the report
     # always reflects the current mission datasets.
@@ -994,6 +1018,8 @@ def generate_report(directory):
             pages_visualizations(pdf, directory)
 
             page_conclusions(pdf, data)
+            if len(points)>1:
+                waypoint_pages(pdf, data)
 
             if pdf.get_pagecount() != TOTAL_PAGES:
 

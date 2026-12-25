@@ -1,4 +1,5 @@
 
+import math
 from pymavlink import mavutil
 
 
@@ -10,6 +11,8 @@ class MissionReceiver:
         self.items = []
         self.waypoints = []
         self.receiving = False
+        self.upload_source = None
+        self.pending = []
 
     def handle_message(self, message):
 
@@ -20,6 +23,8 @@ class MissionReceiver:
         component = message.get_srcComponent()
 
         mission_type = getattr(message, "mission_type", 0)
+        if getattr(message, "target_system", 42) not in (0, 42) or getattr(message, "target_component", 1) not in (0, 1):
+            return
 
         # ==========================================
         # 1. GEOFENCE AND RALLY POINT HANDLING
@@ -72,7 +77,8 @@ class MissionReceiver:
         if msg_type == "MISSION_COUNT":
 
             self.expected_count = message.count
-            self.items = []
+            self.pending = []
+            self.upload_source = (system, component)
             self.receiving = True
 
             print(f"\nIncoming mission: {message.count} items")
@@ -80,6 +86,7 @@ class MissionReceiver:
             if self.expected_count == 0:
 
                 self.waypoints = []
+                self.items = []
                 self.receiving = False
 
                 mav.mission_ack_send(
@@ -111,22 +118,22 @@ class MissionReceiver:
 
         elif msg_type == "MISSION_ITEM_INT":
 
-            if not self.receiving:
+            if not self.receiving or self.upload_source != (system, component):
                 return
 
             # Request the correct sequence if necessary
-            if message.seq != len(self.items):
+            if message.seq != len(self.pending):
 
                 mav.mission_request_int_send(
                     system,
                     component,
-                    len(self.items),
+                    len(self.pending),
                     0
                 )
 
                 return
 
-            self.items.append(message)
+            self.pending.append(message)
 
             print(
                 f"Received item {message.seq}: "
@@ -134,30 +141,28 @@ class MissionReceiver:
             )
 
             # Request the next mission item
-            if len(self.items) < self.expected_count:
+            if len(self.pending) < self.expected_count:
 
                 mav.mission_request_int_send(
                     system,
                     component,
-                    len(self.items),
+                    len(self.pending),
                     0
                 )
 
             # All mission items received
             else:
 
-                self.waypoints = []
-
-                for item in self.items:
-
-                    if item.command == 16:
-
-                        latitude = item.x / 1e7
-                        longitude = item.y / 1e7
-
-                        self.waypoints.append(
-                            (latitude, longitude)
-                        )
+                M = mavutil.mavlink
+                valid_frames = (0, 3, 5, 6, 10, 11)
+                for item in self.pending:
+                    if item.command != M.MAV_CMD_NAV_WAYPOINT or item.frame not in valid_frames or not (-900000000 <= item.x <= 900000000 and -1800000000 <= item.y <= 1800000000):
+                        self.receiving = False
+                        mav.mission_ack_send(system, component, M.MAV_MISSION_UNSUPPORTED, 0)
+                        print("Mission rejected: only global navigation waypoints supported")
+                        return
+                self.items = list(self.pending)
+                self.waypoints = [(item.x / 1e7, item.y / 1e7) for item in self.items]
 
                 mav.mission_ack_send(
                     system,
@@ -182,6 +187,12 @@ class MissionReceiver:
         # ==========================================
         # 4. HANDLE MISSION DOWNLOAD REQUEST
         # ==========================================
+
+        elif msg_type == "MISSION_CLEAR_ALL":
+            self.items = []
+            self.waypoints = []
+            self.receiving = False
+            mav.mission_ack_send(system, component, mavutil.mavlink.MAV_MISSION_ACCEPTED, 0)
 
         elif msg_type == "MISSION_REQUEST_LIST":
 
@@ -219,3 +230,4 @@ class MissionReceiver:
                     item.z,
                     0
                 )
+

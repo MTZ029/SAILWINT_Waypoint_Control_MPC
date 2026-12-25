@@ -1,10 +1,10 @@
-
 """SAILWINT automatic post-mission analysis.
 
 Simulation only. Uses recorded MPC mission data.
 Never reruns the executed MPC mission.
 """
 
+from predictive_wind_field import get_predicted_wind
 import copy
 import math
 import threading
@@ -67,7 +67,7 @@ class AutomaticMissionAnalysis:
         disturbed=False,
         reserve=300.0,
         conventional_speed=2.0,
-        sample_interval=1.0
+        sample_interval=1.0, wind=get_predicted_wind
     ):
 
         if not mission_id:
@@ -183,7 +183,7 @@ class AutomaticMissionAnalysis:
                 disturbed,
                 reserve,
                 conventional_speed,
-                sample_interval
+                sample_interval, copy.deepcopy(wind)
             )
 
             self._jobs[mission_id] = {
@@ -207,7 +207,7 @@ class AutomaticMissionAnalysis:
         disturbed,
         reserve,
         conventional_speed,
-        sample_interval
+        sample_interval, wind
     ):
 
         directory.mkdir(
@@ -237,7 +237,7 @@ class AutomaticMissionAnalysis:
                 reserve=reserve,
                 conventional_speed=conventional_speed,
                 sample_interval=sample_interval,
-                executed_mpc=executed_mpc
+                executed_mpc=executed_mpc, wind=wind
             )
 
             if (

@@ -1,6 +1,7 @@
-
 """SAILWINT simulation-only mission performance comparison."""
 
+from predictive_wind_field import get_predicted_wind
+from weather_provider import WeatherProvider
 import csv
 import json
 import math
@@ -31,13 +32,13 @@ def solve_mpc_mission(
     initial_heading=270.0,
     disturbed=False,
     reserve=300.0,
-    sample_interval=1.0
+    sample_interval=1.0, wind=get_predicted_wind
 ):
 
     controller = IncrementalVesselController(
         config=config,
         reserve=reserve,
-        disturbed=disturbed
+        disturbed=disturbed, wind=wind
     )
 
     controller.heading = initial_heading % 360.0
@@ -59,6 +60,26 @@ def solve_mpc_mission(
 # ============================================================
 
 def mission_successful(summary, config):
+
+    points = getattr(config, "mandatory_waypoints", ()) or (config.goal,)
+    if len(points) > 1 or summary.get("waypoint_count", 0):
+        try:
+            arrivals = json.loads(summary["reached_waypoints_json"])
+            if summary["waypoint_count"] != len(points) or summary["waypoint_index"] != len(points) or len(arrivals) != len(points):
+                return False
+            last_t = last_e = 0.0
+            for i, (arrival, target) in enumerate(zip(arrivals, points)):
+                t, e = arrival["time_s"], arrival["energy_wh"]
+                error = math.dist(arrival["actual_position"], target)
+                if not (arrival["index"] == i and tuple(arrival["position"]) == tuple(target)
+                        and 0 <= error <= 2.0 + 1e-8
+                        and math.isclose(error, arrival["error_m"], abs_tol=1e-8)
+                        and last_t <= t <= summary["duration_s"]
+                        and last_e <= e <= summary["total_energy_wh"]):
+                    return False
+                last_t, last_e = t, e
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
 
     required_values = (
         summary["duration_s"],
@@ -165,6 +186,28 @@ def compare_pair(reference, candidate, config):
 # 4. COMPLETE THREE-STRATEGY COMPARISON
 # ============================================================
 
+def weather_snapshot(wind):
+    if wind is get_predicted_wind:
+        return {"mode": "SIMULATED"}
+    if not isinstance(wind, WeatherProvider):
+        raise ValueError("Report requires a reproducible weather provider")
+    result = {"mode": wind.mode}
+    if wind.mode == "LIVE":
+        result.update(forecast_grid=wind.forecast.grid,
+                      mission_start_timestamp=wind.forecast.mission_start_timestamp)
+    elif wind.mode == "MANUAL":
+        result.update(manual_speed=wind.manual_speed, manual_direction=wind.manual_direction)
+    return result
+
+
+def verify_weather_history(result, wind):
+    for row in result["logger"].rows:
+        expected = wind(row["x_m"], row["y_m"], row["time_s"])
+        for key in ("wind_speed_mps", "wind_direction_deg"):
+            if not math.isclose(row[key], expected[key], abs_tol=1e-7):
+                raise ValueError("Recorded MPC weather mismatch: " + key)
+
+
 def run_comparison(
     config,
     initial_heading=270.0,
@@ -172,7 +215,7 @@ def run_comparison(
     reserve=300.0,
     conventional_speed=CONVENTIONAL_SPEED,
     sample_interval=1.0,
-    executed_mpc=None
+    executed_mpc=None, wind=get_predicted_wind
 ):
 
     if not math.isfinite(initial_heading):
@@ -186,6 +229,12 @@ def run_comparison(
 
     initial_heading %= 360.0
 
+    weather = weather_snapshot(wind)
+    if isinstance(wind, WeatherProvider):
+        wind.validate_mission(config)
+    if executed_mpc is not None:
+        verify_weather_history(executed_mpc, wind)
+
     print("Running conventional baseline...")
 
     conventional = solve_conventional_baseline(
@@ -193,7 +242,7 @@ def run_comparison(
         reference_speed=conventional_speed,
         initial_heading=initial_heading,
         disturbed=disturbed,
-        sample_interval=sample_interval
+        sample_interval=sample_interval, wind=wind
     )
 
     print("Running optimized direct baseline...")
@@ -203,7 +252,7 @@ def run_comparison(
         initial_heading=initial_heading,
         disturbed=disturbed,
         reserve=reserve,
-        sample_interval=sample_interval
+        sample_interval=sample_interval, wind=wind
     )
 
     if executed_mpc is None:
@@ -215,7 +264,7 @@ def run_comparison(
             initial_heading=initial_heading,
             disturbed=disturbed,
             reserve=reserve,
-            sample_interval=sample_interval
+            sample_interval=sample_interval, wind=wind
         )
 
         mpc_source = "STANDALONE_SIMULATION"
@@ -255,6 +304,7 @@ def run_comparison(
     return {
         "metadata": {
             "simulation_only": True,
+            "weather": weather,
             "mission_config": asdict(config),
             "initial_heading_deg": initial_heading,
             "disturbed": disturbed,
@@ -382,6 +432,13 @@ def save_comparison(comparison, directory):
             "strategy": method,
             **result["summary"]
         })
+
+    with (directory / "waypoint_arrivals.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["strategy", "waypoint", "target_east_m", "target_north_m", "actual_east_m", "actual_north_m", "time_s", "energy_wh", "error_m"])
+        for method, result in comparison["results"].items():
+            for event in json.loads(result["summary"].get("reached_waypoints_json", "[]")):
+                writer.writerow([method, event["index"]+1, *event["position"], *event["actual_position"], event["time_s"], event["energy_wh"], event["error_m"]])
 
     fields = list(dict.fromkeys(
         key
@@ -550,7 +607,7 @@ def run_tests():
     zero = {
         "summary": dict(
             comparison["results"]["A"]["summary"],
-            total_energy_wh=0.0
+            total_energy_wh=0.0, waypoint_count=0
         )
     }
 
