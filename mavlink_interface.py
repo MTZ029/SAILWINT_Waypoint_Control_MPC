@@ -33,6 +33,7 @@ if NAV_MODE == "MPC":
     from incremental_vessel_controller import IncrementalVesselController
     from vessel_worker import VesselWorker
     from predictive_wind_field import get_predicted_wind
+    from mpc_route_transmitter import MPCRouteTransmitter
 
 SPEED = 2.0
 DT = 1.0
@@ -75,6 +76,11 @@ frame = None
 mpc_used = False
 mpc_state = None
 
+route_transmitter = (
+    MPCRouteTransmitter()
+    if NAV_MODE == "MPC"
+    else None
+)
 # ==========================================
 # MAVLINK CONNECTION
 # ==========================================
@@ -558,9 +564,18 @@ try:
         # ==================================
 
         if now - last_telemetry >= 1.0:
+            if route_transmitter is not None:
+                if mpc_state is not None and frame is not None and (
+                    (mission_active and armed and worker is not None)
+                    or mpc_state.get("status") in (
+                        "SUCCESS", "FAILED", "ABORTED"
+                    )
+                ):
+                    route_transmitter.publish(mpc_state, frame)
+                else:
+                    route_transmitter.clear()
 
             last_telemetry = now
-
             timestamp = int(now * 1000) % (2**32)
 
             # Report actual simulated mode and arming state to QGC.
@@ -714,9 +729,15 @@ except KeyboardInterrupt:
 
 finally:
 
+    if route_transmitter is not None:
+        route_transmitter.close()
+
     telemetry_logger.close()
+
     if worker is not None:
         worker.close(timeout=0.2)
+
     if wind_service:
         wind_service.close()
+
     connection.close()
