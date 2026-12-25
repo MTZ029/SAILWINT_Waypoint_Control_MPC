@@ -7,6 +7,7 @@ from vessel_dynamics import calculate_vessel_dynamics, update_velocity, RESISTAN
 from speed_controller import PISpeedController
 from navigation_controller import calculate_rudder, WAYPOINT_RADIUS
 from energy_model import BatteryEnergyModel, calculate_electrical_power
+from terminal_approach import calculate_approach_speed
 
 DT = 0.1
 REPLAN_INTERVAL = 600.0
@@ -33,6 +34,8 @@ class IncrementalVesselController:
         self.reason = ''
         self.thrust = self.rudder = self.reference = 0.0
         self.reserve_released = False
+        self.electrical_power = 0.0
+        self.peak_electrical_power = 0.0
 
     def start_mission(self):
         if self.status != 'IDLE':
@@ -91,6 +94,19 @@ class IncrementalVesselController:
         desired = math.degrees(math.atan2(target[0]-self.position[0],target[1]-self.position[1])) % 360
         _, rudder = calculate_rudder(self.heading, desired)
         reference = self.segments[0]['speed']
+
+        # Reduce speed during the final destination approach.
+        # Shared by conventional, optimized direct and MPC.
+        if target == c.goal:
+            remaining_distance = math.dist(
+                self.position,
+                c.goal
+            )
+
+            reference = calculate_approach_speed(
+                planned_speed=reference,
+                remaining_distance=remaining_distance
+            )
         thrust = self.pi.update(reference,self.velocity,dt)['thrust']
         wind = self.planner.wind(*self.position,self.time)
         resistance = RESISTANCE_COEFFICIENT
@@ -106,6 +122,12 @@ class IncrementalVesselController:
         if power*dt/3600 >= self.battery.remaining_energy_wh:
             self.fail('Insufficient battery'); return self.get_state()
         self.battery.update(power,dt)
+
+        self.electrical_power = power
+        self.peak_electrical_power = max(
+            self.peak_electrical_power,
+            power
+        )
         self.position = (self.position[0]+mean_u*math.sin(mean_h)*dt,self.position[1]+mean_u*math.cos(mean_h)*dt)
         self.distance += abs(mean_u)*dt
         self.time = round(self.time+dt,9)
@@ -115,8 +137,34 @@ class IncrementalVesselController:
         elif self.time>=c.deadline-1e-8: self.fail('Deadline reached')
         return self.get_state()
 
+
     def get_state(self):
-        return dict(status=self.status,reason=self.reason,position=self.position,time_s=self.time,heading=self.heading,velocity=self.velocity,reference_speed=self.reference,thrust=self.thrust,rudder=self.rudder,soc=self.battery.soc,energy_wh=self.battery.energy_consumed_wh,distance_m=self.distance,goal_error_m=math.dist(self.position,self.config.goal),solves=self.solves,reserve_released=self.reserve_released,targets=tuple(s['end'] for s in self.segments))
+        return dict(
+            status=self.status,
+            reason=self.reason,
+            position=self.position,
+            time_s=self.time,
+            heading=self.heading,
+            velocity=self.velocity,
+            reference_speed=self.reference,
+            thrust=self.thrust,
+            rudder=self.rudder,
+            electrical_power_w=self.electrical_power,
+            peak_electrical_power_w=self.peak_electrical_power,
+            soc=self.battery.soc,
+            energy_wh=self.battery.energy_consumed_wh,
+            distance_m=self.distance,
+            goal_error_m=math.dist(
+                self.position,
+                self.config.goal
+            ),
+            solves=self.solves,
+            reserve_released=self.reserve_released,
+            targets=tuple(
+                s['end'] for s in self.segments
+            )
+        )
+
 
 
 def run_tests():

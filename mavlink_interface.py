@@ -34,6 +34,8 @@ if NAV_MODE == "MPC":
     from vessel_worker import VesselWorker
     from predictive_wind_field import get_predicted_wind
     from mpc_route_transmitter import MPCRouteTransmitter
+    from automatic_mission_analysis import AutomaticMissionAnalysis
+    from uuid import uuid4
 
 SPEED = 2.0
 DT = 1.0
@@ -75,6 +77,8 @@ worker = None
 frame = None
 mpc_used = False
 mpc_state = None
+analysis_service = None
+analysis_context = None
 
 route_transmitter = (
     MPCRouteTransmitter()
@@ -166,6 +170,13 @@ else:
 telemetry_logger = TelemetryLogger()
 
 try:
+
+    if NAV_MODE == "MPC":
+        analysis_service = AutomaticMissionAnalysis(
+            output_root="data/mission_analysis"
+        )
+
+        print("AUTOMATIC MISSION ANALYSIS ENABLED")
 
     while True:
 
@@ -435,6 +446,28 @@ try:
                     if status == 'SUCCESS':
                         connection.mav.mission_item_reached_send(1)
                         waypoint_index = len(waypoints)
+
+                        try:
+                            completed = worker.get_completed_mission()
+                            if completed is None:
+                                raise RuntimeError(
+                                    worker.get_recording_error()
+                                    or "Completed mission data unavailable"
+                                )
+                            if analysis_context is None:
+                                raise RuntimeError("Missing mission analysis context")
+                            if analysis_service is None:
+                                raise RuntimeError("Analysis service unavailable")
+
+                            analysis_service.submit(
+                                executed_mpc=completed,
+                                **analysis_context
+                            )
+                            print("AUTOMATIC ANALYSIS QUEUED:", analysis_context["mission_id"])
+                        except Exception as exc:
+                            print("AUTOMATIC ANALYSIS SUBMISSION FAILED:", exc)
+
+                    analysis_context = None
                     print('MPC TERMINAL:', status, mpc_state['reason'], mpc_state)
                     mission_active = armed = False
                     current_mode = MODE_HOLD
@@ -446,11 +479,40 @@ try:
                     frame = LocalCoordinateFrame(latitude, longitude)
                     goal = frame.gps_to_local(*waypoints[0])
                     config = MissionConfig(goal=goal)
-                    controller = IncrementalVesselController(config)
+
+                    controller = IncrementalVesselController(
+                        config,
+                        reserve=300.0,
+                        disturbed=False
+                    )
+
                     controller.heading = heading
-                    worker = VesselWorker(controller, simulation_rate=SIMULATION_FACTOR)
+
+                    analysis_context = {
+                        "mission_id": uuid4().hex,
+                        "config": config,
+                        "initial_heading": heading,
+                        "disturbed": False,
+                        "reserve": 300.0,
+                        "conventional_speed": 2.0,
+                        "sample_interval": 1.0
+                    }
+
+                    worker = VesselWorker(
+                        controller,
+                        simulation_rate=SIMULATION_FACTOR,
+                        record_mission=True,
+                        sample_interval=1.0
+                    )
+
                     mpc_state = worker.get_state()
-                    worker.command('start_mission')
+
+                    worker.command("start_mission")
+
+                    print(
+                        "ENGINEERING RECORDING ENABLED:",
+                        analysis_context["mission_id"]
+                    )
                     print('MPC START:', goal, 'deadline:', config.deadline)
                 except Exception as exc:
                     print('MPC START FAILED:', exc)
@@ -741,3 +803,12 @@ finally:
         wind_service.close()
 
     connection.close()
+
+    if analysis_service is not None:
+        print(
+            "Waiting for pending mission analysis jobs..."
+        )
+
+        analysis_service.close(wait=True)
+
+        print("Mission analysis service closed.")
