@@ -96,6 +96,8 @@ class AsyncMPCSupervisor:
         self.pending = None
         self.candidate = None
         self.events = []
+        self.energy_history = []
+        self._energy_rows = {}
         self.version = None
 
         # Environmental identity.
@@ -111,6 +113,12 @@ class AsyncMPCSupervisor:
     ):
         current = self.forecast_tracker.current
 
+        if request_id in self._energy_rows and status in ('READY', 'ACCEPTED', 'REJECTED'):
+            row = self._energy_rows[request_id]
+            row['activation_status'] = status
+            row['activated'] = status == 'ACCEPTED'
+            row['activation_reason'] = reason
+            row['decision_time_s'] = t
         self.events.append(dict(
             time_s=t,
             status=status,
@@ -258,6 +266,10 @@ class AsyncMPCSupervisor:
 
         # Handle mission identity changes.
         if self.version != mission_version:
+            if self.candidate is not None:
+                self.record(t, 'REJECTED', 'Mission changed before activation',
+                            request_id=self.candidate['request_id'],
+                            forecast_revision=self.candidate['forecast_revision'])
             self.version = mission_version
             self.candidate = None
             self.next_plan = t
@@ -385,6 +397,28 @@ class AsyncMPCSupervisor:
                     )
                 )
 
+                comparison = result.get('energy_comparison')
+                if isinstance(comparison, dict):
+                    inc = result.get('incumbent_evaluation') or {}
+                    cand = result.get('candidate_evaluation') or {}
+                    row = dict(comparison)
+                    row.update(request_id=rid, mission_version=version,
+                               forecast_revision=requested_revision, time_s=t,
+                               activation_time=activation, worker_status=result.get('status'),
+                               identity_valid=identity_valid, revision_valid=revision_valid,
+                               timing_valid=timing_valid,
+                               incumbent_final_energy_wh=inc.get('final_energy_wh'),
+                               candidate_final_energy_wh=cand.get('final_energy_wh'),
+                               incumbent_evaluation_seconds=inc.get('evaluation_seconds'),
+                               candidate_evaluation_seconds=cand.get('evaluation_seconds'),
+                               activated=False, activation_status='NOT_ACTIVATED',
+                               activation_reason='', decision_time_s=t)
+                    self.energy_history.append(row)
+                    self._energy_rows[rid] = row
+                    if identity_valid and revision_valid and timing_valid and comparison.get('mission_risk'):
+                        self.record(t, 'MISSION_RISK', comparison.get('reason', ''),
+                                    request_id=rid, forecast_revision=requested_revision)
+
                 worker_failure = (
                     self.recovery_aware
                     and result.get('status') in (
@@ -466,6 +500,10 @@ class AsyncMPCSupervisor:
             active.status != 'RUNNING'
             or t >= self.deadline - 1e-8
         ):
+            if self.candidate is not None:
+                self.record(t, 'REJECTED', 'Mission terminated before activation',
+                            request_id=self.candidate['request_id'],
+                            forecast_revision=self.candidate['forecast_revision'])
             self.candidate = None
             self.state = 'TERMINAL'
             return self.state

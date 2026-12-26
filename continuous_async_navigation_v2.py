@@ -43,6 +43,7 @@ def execute_navigation(active, wind, worker, deadline, interval=30., latency=15.
         status,reason='FAILED','Mandatory arrival mismatch'
     return dict(status=status,reason=reason,time_s=active.vessel.time,wall_seconds=perf_counter()-start,simulation_seconds=active.vessel.time-initial_time,net_wh=initial_energy-active.vessel.battery.energy_wh,battery=active.vessel.battery.get_summary(),arrivals=arrivals,events=supervisor.events,steps=steps,
                 latency_history=supervisor.latency_history,
+                energy_history=supervisor.energy_history,
                 worker_events=(
                     list(worker.events)
                     if supervisor.recovery_aware

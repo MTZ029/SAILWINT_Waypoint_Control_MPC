@@ -1,4 +1,3 @@
-
 """Simulation-only background prediction, optimization and validation."""
 
 from dataclasses import dataclass
@@ -12,6 +11,8 @@ import os
 from future_state_predictor import predicted_request
 from async_optimization_worker import solve_request, WindSnapshot
 from safe_route_switching import prepare, Policy
+from incumbent_route_evaluator import evaluate_route
+from energy_aware_acceptance import EnergyAcceptancePolicy, decide_route_acceptance
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class PipelineRequest:
     settings: dict
     policy: Policy = Policy()
     forecast_revision: int = 0
+    energy_policy: EnergyAcceptancePolicy | None = None
 
 
 def make_request(
@@ -37,6 +39,7 @@ def make_request(
     policy=Policy(),
     *,
     forecast_revision=0,
+    energy_policy=None,
     **settings
 ):
     if (
@@ -53,6 +56,9 @@ def make_request(
     ):
         raise ValueError('Invalid forecast revision')
 
+    if energy_policy is not None and not isinstance(energy_policy, EnergyAcceptancePolicy):
+        raise TypeError("Invalid energy policy")
+
     return PipelineRequest(
         request_id=request_id,
         mission_version=mission_version,
@@ -62,7 +68,8 @@ def make_request(
         deadline=deadline,
         settings=deepcopy(settings),
         policy=policy,
-        forecast_revision=forecast_revision
+        forecast_revision=forecast_revision,
+        energy_policy=energy_policy
     )
 
 
@@ -105,6 +112,22 @@ def run_pipeline(job):
 
     out['activation_time'] = req.time_s
 
+    def assess_incumbent():
+        incumbent = evaluate_route(predicted, job.wind, req.deadline,
+                                   job.policy.minimum_energy_wh)
+        out['incumbent_evaluation'] = incumbent
+        return incumbent
+
+    def unavailable_candidate(reason):
+        if job.energy_policy is not None:
+            incumbent = assess_incumbent()
+            out['energy_comparison'] = dict(
+                accepted=False, reason=reason,
+                mission_risk=incumbent['status'] == 'INFEASIBLE',
+                incumbent_status=incumbent['status'],
+                candidate_status='NOT_EVALUATED', improvement_wh=None,
+                threshold_wh=job.energy_policy.minimum_improvement_wh)
+
     # Stage 2: Route optimization.
     tick = perf_counter()
 
@@ -113,6 +136,7 @@ def run_pipeline(job):
     out['optimization_seconds'] = perf_counter() - tick
 
     if result['status'] != 'FEASIBLE':
+        unavailable_candidate('NO_FEASIBLE_PLAN')
         return finish(
             result['status'],
             reason='No feasible plan'
@@ -133,6 +157,25 @@ def run_pipeline(job):
     )
 
     out['validation_seconds'] = perf_counter() - tick
+
+    # Stage 4: optional comparison, exclusively in the worker.
+    if job.energy_policy is not None:
+        candidate = decision.get('evaluation')
+        if candidate is not None:
+            incumbent = evaluate_route(predicted, job.wind, req.deadline,
+                                       job.policy.minimum_energy_wh)
+            comparison = decide_route_acceptance(incumbent, candidate, job.energy_policy)
+            out['energy_comparison'] = comparison
+            out['incumbent_evaluation'] = incumbent
+            out['candidate_evaluation'] = candidate
+            if not comparison['accepted'] or decision['status'] != 'ACCEPT':
+                decision = dict(status='REJECT', reason=(comparison['reason']
+                                if not comparison['accepted'] else decision['reason']),
+                                evaluation=candidate)
+
+
+        else:
+            unavailable_candidate('CANDIDATE_NOT_EVALUATED')
 
     return finish(
         'READY' if decision['status'] == 'ACCEPT' else 'REJECT',

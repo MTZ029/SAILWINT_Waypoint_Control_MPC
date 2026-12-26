@@ -5,6 +5,7 @@ import math
 from future_state_predictor import ActiveNavigation, Leg
 from waypoint_guidance_advanced import WaypointGuidance
 from numerical_state_equivalence import equivalent_signatures
+from incumbent_route_evaluator import evaluate_route
 
 @dataclass(frozen=True)
 class Policy:
@@ -63,16 +64,15 @@ def prepare(active, predicted, request, result, wind, mission_version, expected_
     if old is not None:
         g.filtered_slip=old.filtered_slip; g.heading_reference=old.heading_reference; g.controller=old.controller
     g.next_update=candidate.vessel.time; candidate.guidance=g
-    trial=deepcopy(candidate)
-    try:
-        while trial.status=='RUNNING' and trial.vessel.time<request.deadline-1e-8:
-            before=trial.vessel.time
-            trial.step(wind,min(.1,request.deadline-before))
-            if trial.vessel.battery.energy_wh<policy.minimum_energy_wh: return reject('Battery reserve violated')
-            if trial.status=='RUNNING' and trial.vessel.time<=before: return reject('Rollout stalled')
-    except (ValueError,RuntimeError,ArithmeticError) as exc: return reject('Rollout error: '+str(exc))
-    if trial.status!='SUCCESS' or tuple(trial.arrivals)!=tuple(active.arrivals)+request.targets: return reject('Rollout infeasible')
-    return dict(status='ACCEPT',reason='',signature=signature(active),candidate=candidate,mission_version=mission_version,request_id=request.request_id,arrival_time=trial.vessel.time,final_energy_wh=trial.vessel.battery.energy_wh,errors=errors)
+    evaluation = evaluate_route(candidate, wind, request.deadline, policy.minimum_energy_wh)
+    if evaluation['status'] != 'FEASIBLE':
+        return dict(status='REJECT', reason=evaluation['reason'], evaluation=evaluation)
+    if evaluation['arrivals'] != tuple(active.arrivals) + request.targets:
+        return reject('Rollout infeasible')
+    return dict(status='ACCEPT', reason='', signature=signature(active), candidate=candidate,
+                mission_version=mission_version, request_id=request.request_id,
+                arrival_time=evaluation['arrival_time'], final_energy_wh=evaluation['final_energy_wh'],
+                errors=errors, evaluation=evaluation)
 
 
 
@@ -109,4 +109,3 @@ def activate(active, decision, mission_version, request_id):
     active.guidance = g
 
     return True
-
