@@ -9,6 +9,8 @@ from collections import Counter
 from statistics import mean
 from async_optimization_worker import WindSnapshot
 from async_planning_pipeline import PlanningPipeline
+from recoverable_planning_pipeline import RecoverablePlanningPipeline
+from worker_timeout_policy import WorkerTimeoutParameters
 from future_state_predictor import ActiveNavigation, Leg
 from continuous_async_navigation_v2 import execute_navigation
 from coupled_vessel_model_advanced import CoupledVessel
@@ -29,13 +31,41 @@ def save(path,rows):
         writer=csv.DictWriter(f,fieldnames=fields); writer.writeheader(); writer.writerows(rows)
 
 
-def output_root(adaptive=False):
+def output_root(adaptive=False, recoverable=False):
+    name = 'async_spatial_regression'
+
     if adaptive:
-        return Path('data/async_spatial_regression_adaptive')
-    return Path('data/async_spatial_regression')
+        name += '_adaptive'
+
+    if recoverable:
+        name += '_recoverable'
+
+    return Path('data') / name
 
 
-def run(scenario,latency,adaptive=False):
+def create_pipeline(
+    recoverable=False,
+    timeout_parameters=None
+):
+    if recoverable:
+        return RecoverablePlanningPipeline(
+            parameters=(
+                WorkerTimeoutParameters()
+                if timeout_parameters is None
+                else timeout_parameters
+            )
+        )
+
+    return PlanningPipeline()
+
+
+def run(
+    scenario,
+    latency,
+    adaptive=False,
+    recoverable=False,
+    timeout_parameters=None
+):
     def actual(x,y,t): return forecast(scenario,t)(x,y,t)
     initial=optimize_trim(0,1,5+3*math.exp(-(30/35)**2),270,initial_soc=80)['state']
     vessel=CoupledVessel(replace(initial,x=0,y=0),initial_soc=80)
@@ -53,17 +83,134 @@ def run(scenario,latency,adaptive=False):
     assert tuple(l.end for l in legs if l.mandatory)==TARGETS
     active=ActiveNavigation(vessel,legs)
     print('Starting paced mission:',scenario,'initial solve seconds:',initial_s,flush=True)
-    with PlanningPipeline() as worker:
+    print(
+        'Planning worker:',
+        'RECOVERABLE' if recoverable else 'ORIGINAL',
+        flush=True
+    )
+
+    with create_pipeline(
+        recoverable,
+        timeout_parameters
+    ) as worker:
         result=execute_navigation(active,actual,worker,DEADLINE,interval=30.,latency=latency,adaptive_latency=adaptive,forecast_at=lambda t:forecast(scenario,t),speeds=(.5,1.,2.),beam_width=3,detour_fraction=.25,samples=2,horizon=30.,reserve=10.)
         tick=perf_counter()
     shutdown=perf_counter()-tick
-    out=output_root(adaptive)/scenario; out.mkdir(parents=True,exist_ok=True)
+    out=output_root(adaptive,recoverable)/scenario; out.mkdir(parents=True,exist_ok=True)
     for key in ('steps','events','arrivals'): save(out/(key+'.csv'),result[key])
     b=result['battery']; steps=result['steps']; counts=Counter(e['status'] for e in result['events'])
     row=dict(scenario=scenario,method='D',status=result['status'],reason=result['reason'],time_s=result['time_s'],net_wh=result['net_wh'],soc_percent=b['soc_percent'],arrivals=len(result['arrivals']),max_arrival_error_m=max((a['error_m'] for a in result['arrivals']),default=None),initial_solve_s=initial_s,initial_predicted_wh=plan['energy_wh'],submitted=counts['SUBMITTED'],ready=counts['READY'],accepted=counts['ACCEPTED'],rejected=counts['REJECTED'],errors=counts['ERROR'],planning_steps=sum(s['supervisor_state']=='PLANNING' and s['dt']>0 for s in steps),max_compute_s=max((s['compute_seconds'] for s in steps),default=0),overruns=sum(s['compute_seconds']>.1 for s in steps),max_lateness_s=max((s['start_lateness_seconds'] for s in steps),default=0),wall_s=result['wall_seconds'],shutdown_s=shutdown,balance_error_wh=b['energy_balance_error_wh'],latency_s=latency)
     row['prediction_mode'] = (
         'ADAPTIVE' if adaptive else 'FIXED'
     )
+
+    row['worker_mode'] = (
+        'RECOVERABLE' if recoverable else 'ORIGINAL'
+    )
+
+    if recoverable:
+
+        worker_events = result['worker_events']
+        worker_summary = result['worker_summary']
+
+        save(
+            out/'worker_events.csv',
+            worker_events
+        )
+
+        save(
+            out/'worker_summary.csv',
+            [worker_summary]
+        )
+
+        worker_counts = Counter(
+            e['status'] for e in worker_events
+        )
+
+        recovery_durations = []
+        recovery_start = None
+
+        for event in worker_events:
+
+            if event['status'] == 'RECOVERY_STARTED':
+                recovery_start = event['wall_time_s']
+
+            elif event['status'] == 'RECOVERY_COMPLETED':
+
+                if recovery_start is not None:
+
+                    recovery_durations.append(
+                        event['wall_time_s']
+                        - recovery_start
+                    )
+
+                recovery_start = None
+
+            elif event['status'] == 'RECOVERY_FAILED':
+                recovery_start = None
+
+        row.update(
+            worker_timeouts=(
+                worker_summary['total_timeouts']
+            ),
+            worker_failures=(
+                worker_summary['total_failures']
+            ),
+            worker_non_timeout_failures=(
+                worker_summary['total_failures']
+                - worker_summary['total_timeouts']
+            ),
+            worker_completions=(
+                worker_summary['total_completions']
+            ),
+            worker_generation=(
+                worker_summary['generation']
+            ),
+            worker_final_state=(
+                worker_summary['state']
+            ),
+            worker_recovery_exhausted=(
+                worker_summary['recovery_exhausted']
+            ),
+            recovery_attempts=(
+                worker_counts['RECOVERY_STARTED']
+            ),
+            completed_pool_replacements=(
+                worker_counts['RECOVERY_COMPLETED']
+            ),
+            recovery_failures=(
+                worker_counts['RECOVERY_FAILED']
+            ),
+            supervisor_recoveries=(
+                counts['WORKER_RECOVERED']
+            ),
+            mean_recovery_s=(
+                mean(recovery_durations)
+                if recovery_durations else None
+            ),
+            maximum_recovery_s=(
+                max(recovery_durations)
+                if recovery_durations else None
+            ),
+            recovering_navigation_s=sum(
+                s['dt'] for s in steps
+                if s['supervisor_state']=='RECOVERING'
+            ),
+            cooldown_navigation_s=sum(
+                s['dt'] for s in steps
+                if s['supervisor_state']=='COOLDOWN'
+            ),
+            degraded_navigation_s=sum(
+                s['dt'] for s in steps
+                if s['supervisor_state']=='DEGRADED'
+            ),
+            worker_timeout_events=(
+                counts['WORKER_TIMEOUT']
+            ),
+            worker_error_events=(
+                counts['WORKER_ERROR']
+            )
+        )
 
     history = result['latency_history']
 
@@ -176,6 +323,29 @@ def run(scenario,latency,adaptive=False):
             )
         )
 
+    if recoverable:
+
+        checks.update(
+            worker_diagnostics=(
+                worker_summary is not None
+                and len(worker_events)>0
+            ),
+            worker_nominal_health=(
+                worker_summary['total_failures']==0
+                and worker_summary['fatal_error'] is None
+                and not worker_summary['recovery_exhausted']
+            ),
+            worker_completed_planning=(
+                worker_summary['total_completions']>0
+            ),
+            no_unexpected_recovery=(
+                worker_counts['RECOVERY_STARTED']==0
+            ),
+            no_degraded_navigation=(
+                row['degraded_navigation_s']==0
+            )
+        )
+
     print('Checks:',checks,flush=True)
     return row,all(checks.values())
 
@@ -185,7 +355,47 @@ if __name__=='__main__':
         '--adaptive',
         action='store_true',
         help='Enable adaptive MPC prediction horizons'
-    ); a=p.parse_args()
+    )
+
+    p.add_argument(
+        '--recoverable',
+        action='store_true',
+        help='Enable automatic planning worker recovery'
+    )
+
+    p.add_argument(
+        '--worker-timeout',
+        type=float,
+        default=40.
+    )
+
+    p.add_argument(
+        '--worker-retry-delay',
+        type=float,
+        default=2.
+    )
+
+    p.add_argument(
+        '--worker-max-failures',
+        type=int,
+        default=3
+    )
+
+    a=p.parse_args()
+
+    try:
+
+        timeout_parameters = WorkerTimeoutParameters(
+            hard_timeout_s=a.worker_timeout,
+            retry_delay_s=a.worker_retry_delay,
+            maximum_consecutive_recoveries=(
+                a.worker_max_failures
+            )
+        )
+
+    except ValueError as exc:
+
+        p.error(str(exc))
     if not 0<a.latency<30: p.error('latency must be between 0 and 30 seconds')
     if a.adaptive and not 3<=a.latency<=25:
         p.error(
@@ -196,7 +406,13 @@ if __name__=='__main__':
     assert forecast('shifting_field',149.9).center==-30 and forecast('shifting_field',150).center==30
     rows=[]; passed=True
     for scenario in ('stationary_field','shifting_field') if a.scenario=='both' else (a.scenario,):
-        row,ok=run(scenario,a.latency,adaptive=a.adaptive); rows.append(row); passed &= ok
-    save(output_root(a.adaptive)/('comparison_'+a.scenario+'.csv'),rows)
+        row,ok=run(
+            scenario,
+            a.latency,
+            adaptive=a.adaptive,
+            recoverable=a.recoverable,
+            timeout_parameters=timeout_parameters
+        ); rows.append(row); passed &= ok
+    save(output_root(a.adaptive,a.recoverable)/('comparison_'+a.scenario+'.csv'),rows)
     print('ALL ASYNC SPATIAL REGRESSION CHECKS PASSED' if passed else 'ASYNC SPATIAL REGRESSION REQUIRES REVIEW',flush=True)
     raise SystemExit(0 if passed else 1)
