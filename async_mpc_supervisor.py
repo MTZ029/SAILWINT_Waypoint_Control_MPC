@@ -6,6 +6,10 @@ import math
 from async_planning_pipeline import make_request
 from safe_route_switching import activate, Policy
 from forecast_revision import ForecastRevisionTracker
+from adaptive_latency import (
+    LatencyParameters,
+    AdaptiveLatencyEstimator
+)
 
 
 class AsyncMPCSupervisor:
@@ -17,6 +21,9 @@ class AsyncMPCSupervisor:
         interval=30.,
         latency=15.,
         policy=Policy(),
+        *,
+        adaptive_latency=False,
+        latency_parameters=None,
         **settings
     ):
         if (
@@ -29,6 +36,48 @@ class AsyncMPCSupervisor:
         self.deadline = deadline
         self.interval = interval
         self.latency = latency
+
+        if type(adaptive_latency) is not bool:
+            raise ValueError('Invalid adaptive latency mode')
+
+        self.adaptive_latency = adaptive_latency
+        self.latency_estimator = None
+        self.latency_history = []
+
+        if self.adaptive_latency:
+
+            if latency_parameters is None:
+
+                latency_parameters = LatencyParameters(
+                    initial_horizon=latency,
+                    replanning_interval=interval
+                )
+
+            if not isinstance(
+                latency_parameters,
+                LatencyParameters
+            ):
+                raise TypeError('Invalid latency parameters')
+
+            if not math.isclose(
+                latency_parameters.replanning_interval,
+                interval,
+                rel_tol=0.,
+                abs_tol=1e-10
+            ):
+                raise ValueError('Latency interval mismatch')
+
+            if not math.isclose(
+                latency_parameters.initial_horizon,
+                latency,
+                rel_tol=0.,
+                abs_tol=1e-10
+            ):
+                raise ValueError('Initial horizon mismatch')
+
+            self.latency_estimator = AdaptiveLatencyEstimator(
+                latency_parameters
+            )
 
         self.policy = policy
         self.settings = dict(settings)
@@ -70,6 +119,86 @@ class AsyncMPCSupervisor:
             )
         ))
 
+    @property
+    def prediction_horizon(self):
+
+        if self.latency_estimator is None:
+            return self.latency
+
+        return self.latency_estimator.horizon
+
+    def observe_planning_latency(
+        self,
+        t,
+        result,
+        request_id,
+        requested_version,
+        requested_revision,
+        used_horizon,
+        identity_valid
+    ):
+
+        if self.latency_estimator is None:
+            return
+
+        status = result.get('status')
+        measured = result.get('latency_seconds')
+
+        previous = self.prediction_horizon
+
+        included = False
+        reason = ''
+
+        if not identity_valid:
+            reason = 'Invalid mission or request identity'
+
+        elif (
+            type(result.get('forecast_revision')) is not int
+            or result.get('forecast_revision')
+            != requested_revision
+        ):
+            reason = 'Invalid forecast identity'
+
+        elif status not in (
+            'READY',
+            'REJECT',
+            'INFEASIBLE'
+        ):
+            reason = 'Incomplete or unsuccessful computation'
+
+        elif (
+            isinstance(measured, bool)
+            or not isinstance(measured, (int, float))
+            or not math.isfinite(measured)
+            or measured < 0
+        ):
+            reason = 'Invalid latency measurement'
+
+        else:
+
+            self.latency_estimator.observe(measured)
+            included = True
+            reason = 'Completed planning computation'
+
+        self.latency_history.append(dict(
+            time_s=t,
+            request_id=request_id,
+            mission_version=requested_version,
+            forecast_revision=requested_revision,
+            worker_status=status,
+            used_horizon_s=used_horizon,
+            measured_latency_s=measured,
+            previous_horizon_s=previous,
+            next_horizon_s=self.prediction_horizon,
+            included=included,
+            reason=reason,
+            upper_bound_limited=(
+                self.latency_estimator.get_summary()[
+                    'upper_bound_limited'
+                ]
+            )
+        ))
+
     def tick(self, active, wind, mission_version):
 
         t = active.vessel.time
@@ -79,6 +208,9 @@ class AsyncMPCSupervisor:
             self.version = mission_version
             self.candidate = None
             self.next_plan = t
+
+            if self.latency_estimator is not None:
+                self.latency_estimator.reset()
 
         # Observe the current immutable forecast.
         previous = self.forecast_tracker.current
@@ -126,9 +258,13 @@ class AsyncMPCSupervisor:
 
             if result is not None:
 
-                rid, version, activation, requested_revision = (
-                    self.pending
-                )
+                (
+                    rid,
+                    version,
+                    activation,
+                    requested_revision,
+                    used_horizon
+                ) = self.pending
 
                 self.pending = None
 
@@ -136,6 +272,16 @@ class AsyncMPCSupervisor:
                     version == mission_version
                     and result.get('request_id') == rid
                     and result.get('mission_version') == version
+                )
+
+                self.observe_planning_latency(
+                    t,
+                    result,
+                    rid,
+                    version,
+                    requested_revision,
+                    used_horizon,
+                    identity_valid
                 )
 
                 revision_valid = (
@@ -277,10 +423,13 @@ class AsyncMPCSupervisor:
 
         self.state = 'IDLE'
 
+        # Select the horizon for this request only.
+        selected_horizon = self.prediction_horizon
+
         # Submit a new forecast-aware planning request.
         if (
             t >= self.next_plan - 1e-8
-            and t + self.latency < self.deadline
+            and t + selected_horizon < self.deadline
         ):
 
             self.sequence += 1
@@ -293,7 +442,7 @@ class AsyncMPCSupervisor:
                     mission_version,
                     active,
                     current.snapshot,
-                    self.latency,
+                    selected_horizon,
                     self.deadline,
                     self.policy,
                     forecast_revision=revision,
@@ -316,8 +465,9 @@ class AsyncMPCSupervisor:
             self.pending = (
                 self.sequence,
                 mission_version,
-                t + self.latency,
-                revision
+                t + selected_horizon,
+                revision,
+                selected_horizon
             )
 
             self.state = 'PLANNING'
