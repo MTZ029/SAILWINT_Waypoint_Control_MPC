@@ -38,7 +38,28 @@ def main():
     print('State mismatch rejection and active route preservation: PASSED')
     a,w,p,s=setup(); p.finish(); advance(a,w,p.result['activation_time']+3); s.tick(a,w,1); assert s.events[-1]['status']=='REJECTED'
     a,w,p,s=setup(); p.finish(); s.tick(a,w,2); assert any(e['status']=='REJECTED' for e in s.events); assert p.count==2
-    a,w,p,s=setup(); p.result=dict(request_id=1,mission_version=1,status='ERROR',reason='Injected failure'); s.tick(a,w,1); assert s.events[-1]['status']=='REJECTED'
+
+
+    a, w, p, s = setup()
+
+    p.result = dict(
+        request_id=1,
+        mission_version=1,
+        forecast_revision=0,
+        status='ERROR',
+        reason='Injected failure'
+    )
+
+    before = signature(a)
+
+    s.tick(a, w, 1)
+
+    assert s.events[-1]['status'] == 'REJECTED'
+    assert s.events[-1]['reason'] == 'Injected failure'
+    assert signature(a) == before
+    assert p.count == 1
+
+
     a,w,p,s=setup(); p.finish(); a.status='SUCCESS'; assert s.tick(a,w,1)=='TERMINAL'; assert s.candidate is None
     print('Late result, mission version, failure and terminal handling: PASSED')
     print('ALL ASYNCHRONOUS MPC SUPERVISOR TESTS PASSED')
