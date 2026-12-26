@@ -1,4 +1,3 @@
-
 """Validate adaptive mission integration and fractional boundaries."""
 
 import math
@@ -9,6 +8,7 @@ from pathlib import Path
 from async_spatial_regression import output_root
 
 from future_state_predictor import predict_future
+from sampling_grid import align_horizon
 
 from numerical_state_equivalence import equivalent_signatures
 
@@ -171,26 +171,34 @@ def main():
 
     s.tick(a, w, 1)
 
+    aligned = align_horizon(selected)
+    check("Upward alignment", selected < aligned < selected + .1)
+    check("Independent grid check", math.isclose(aligned, math.ceil(selected * 10) / 10, abs_tol=1e-9))
     check(
-        "Fractional horizon submitted",
+        "Aligned horizon submitted",
         p.count == 2
         and math.isclose(
             p.job.latency,
-            selected,
+            aligned,
             abs_tol=1e-9
         )
     )
 
     activation = s.pending[2]
+    check("Frozen aligned horizon", math.isclose(s.pending[4], aligned, abs_tol=1e-9))
+    check("Aligned activation clock", math.isclose(activation, a.vessel.time + aligned, abs_tol=1e-9))
+    predicted = predict_future(a, w, aligned)
+    before = signature(a)
 
     p.finish()
+    check("Worker prediction matches reference", equivalent_signatures(signature(p.result["predicted"]), signature(predicted)))
 
     p.result["latency_seconds"] = 2.123
 
     s.tick(a, w, 1)
 
     check(
-        "Fractional activation time preserved",
+        "Aligned activation time preserved",
         s.candidate is not None
         and math.isclose(
             s.candidate["activation_time"],
@@ -199,12 +207,15 @@ def main():
         )
     )
 
-    advance_to_boundary(a, w, activation)
+    check("Planning preserves active state", signature(a) == before)
+    steps = advance_to_boundary(a, w, activation)
+    check("No fractional activation steps", bool(steps) and all(math.isclose(dt, .1, rel_tol=0., abs_tol=1e-8) for dt in steps))
+    check("Aligned state equivalence", equivalent_signatures(signature(a), signature(predicted)))
 
     s.tick(a, w, 1)
 
     check(
-        "Fractional candidate successfully activated",
+        "Aligned candidate successfully activated",
         s.events[-1]["status"] == "ACCEPTED"
     )
 
@@ -262,6 +273,19 @@ def main():
             abs_tol=1e-9
         )
     )
+
+    # A legitimate fractional boundary must still be supported.
+    a, w, p, s = make_supervisor()
+    steps = advance_to_boundary(a, w, a.vessel.time + .245)
+    check("Fractional terminal-like boundary preserved",
+          len(steps) == 3 and math.isclose(steps[-1], .045, abs_tol=1e-9))
+
+    # A rounded duration alone does not align an off-grid absolute clock.
+    a, w, p, s = make_supervisor()
+    a.step(w, .037)
+    target = a.vessel.time + align_horizon(5.123)
+    check("Off-grid absolute activation limitation exposed",
+          not math.isclose(target * 10, round(target * 10), abs_tol=1e-8))
 
     print()
     print("ALL ADAPTIVE MISSION INTEGRATION TESTS PASSED")

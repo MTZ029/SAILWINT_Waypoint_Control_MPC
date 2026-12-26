@@ -1,8 +1,8 @@
-
 """Simulation-only forecast-aware asynchronous MPC supervisor."""
 
 import math
 
+from sampling_grid import align_horizon
 from async_planning_pipeline import make_request
 from safe_route_switching import activate, Policy
 from forecast_revision import ForecastRevisionTracker
@@ -552,7 +552,10 @@ class AsyncMPCSupervisor:
                 return self.state
 
         # Select the horizon for this request only.
-        selected_horizon = self.prediction_horizon
+        raw_horizon = self.prediction_horizon
+        selected_horizon = align_horizon(raw_horizon)
+        if selected_horizon >= self.interval:
+            return self.state
 
         # Submit a new forecast-aware planning request.
         if (
