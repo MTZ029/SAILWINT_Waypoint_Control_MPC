@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from collections import Counter
+from statistics import mean
 from async_optimization_worker import WindSnapshot
 from async_planning_pipeline import PlanningPipeline
 from future_state_predictor import ActiveNavigation, Leg
@@ -28,12 +29,23 @@ def save(path,rows):
         writer=csv.DictWriter(f,fieldnames=fields); writer.writeheader(); writer.writerows(rows)
 
 
-def run(scenario,latency):
+def output_root(adaptive=False):
+    if adaptive:
+        return Path('data/async_spatial_regression_adaptive')
+    return Path('data/async_spatial_regression')
+
+
+def run(scenario,latency,adaptive=False):
     def actual(x,y,t): return forecast(scenario,t)(x,y,t)
     initial=optimize_trim(0,1,5+3*math.exp(-(30/35)**2),270,initial_soc=80)['state']
     vessel=CoupledVessel(replace(initial,x=0,y=0),initial_soc=80)
     battery=vessel.battery
     planner=TransitionAwareRoutePlanner(HybridSegmentEvaluator(forecast(scenario,0),samples=2,horizon=30),speeds=(.5,1,2),beam_width=3,detour_fraction=.25)
+    print(
+        'Prediction horizon mode:',
+        'ADAPTIVE' if adaptive else 'FIXED',
+        flush=True
+    )
     print('Initial planning:',scenario,flush=True)
     tick=perf_counter(); plan=planner.solve(vessel,TARGETS,DEADLINE-10); initial_s=perf_counter()-tick
     if not plan: raise RuntimeError('No initial feasible plan')
@@ -42,26 +54,149 @@ def run(scenario,latency):
     active=ActiveNavigation(vessel,legs)
     print('Starting paced mission:',scenario,'initial solve seconds:',initial_s,flush=True)
     with PlanningPipeline() as worker:
-        result=execute_navigation(active,actual,worker,DEADLINE,interval=30.,latency=latency,forecast_at=lambda t:forecast(scenario,t),speeds=(.5,1.,2.),beam_width=3,detour_fraction=.25,samples=2,horizon=30.,reserve=10.)
+        result=execute_navigation(active,actual,worker,DEADLINE,interval=30.,latency=latency,adaptive_latency=adaptive,forecast_at=lambda t:forecast(scenario,t),speeds=(.5,1.,2.),beam_width=3,detour_fraction=.25,samples=2,horizon=30.,reserve=10.)
         tick=perf_counter()
     shutdown=perf_counter()-tick
-    out=Path('data/async_spatial_regression')/scenario; out.mkdir(parents=True,exist_ok=True)
+    out=output_root(adaptive)/scenario; out.mkdir(parents=True,exist_ok=True)
     for key in ('steps','events','arrivals'): save(out/(key+'.csv'),result[key])
     b=result['battery']; steps=result['steps']; counts=Counter(e['status'] for e in result['events'])
     row=dict(scenario=scenario,method='D',status=result['status'],reason=result['reason'],time_s=result['time_s'],net_wh=result['net_wh'],soc_percent=b['soc_percent'],arrivals=len(result['arrivals']),max_arrival_error_m=max((a['error_m'] for a in result['arrivals']),default=None),initial_solve_s=initial_s,initial_predicted_wh=plan['energy_wh'],submitted=counts['SUBMITTED'],ready=counts['READY'],accepted=counts['ACCEPTED'],rejected=counts['REJECTED'],errors=counts['ERROR'],planning_steps=sum(s['supervisor_state']=='PLANNING' and s['dt']>0 for s in steps),max_compute_s=max((s['compute_seconds'] for s in steps),default=0),overruns=sum(s['compute_seconds']>.1 for s in steps),max_lateness_s=max((s['start_lateness_seconds'] for s in steps),default=0),wall_s=result['wall_seconds'],shutdown_s=shutdown,balance_error_wh=b['energy_balance_error_wh'],latency_s=latency)
-    save(out/'summary.csv',[row]); print(row,flush=True)
+    row['prediction_mode'] = (
+        'ADAPTIVE' if adaptive else 'FIXED'
+    )
+
+    history = result['latency_history']
+
+    if adaptive:
+
+        save(out/'latency_history.csv', history)
+
+        estimator = result['latency_estimator']
+
+        save(out/'latency_estimator.csv', [estimator])
+
+        included = [
+            h for h in history if h['included']
+        ]
+
+        horizons = [
+            h['used_horizon_s'] for h in included
+        ]
+
+        measurements = [
+            h['measured_latency_s'] for h in included
+        ]
+
+        covered = [
+            h for h in included
+            if h['measured_latency_s']
+            <= h['used_horizon_s']
+        ]
+
+        row.update(
+            latency_observations=len(included),
+            excluded_latency_observations=(
+                len(history)-len(included)
+            ),
+            mean_horizon_s=(
+                mean(horizons) if horizons else None
+            ),
+            minimum_horizon_s=(
+                min(horizons) if horizons else None
+            ),
+            maximum_horizon_s=(
+                max(horizons) if horizons else None
+            ),
+            final_horizon_s=(
+                estimator['prediction_horizon_seconds']
+            ),
+            mean_measured_latency_s=(
+                mean(measurements)
+                if measurements else None
+            ),
+            maximum_measured_latency_s=(
+                max(measurements)
+                if measurements else None
+            ),
+            latency_coverage_percent=(
+                100.*len(covered)/len(included)
+                if included else None
+            ),
+            cumulative_early_wait_s=sum(
+                max(
+                    0.,
+                    h['used_horizon_s']
+                    - h['measured_latency_s']
+                )
+                for h in included
+            ),
+            horizon_misses=(
+                len(included)-len(covered)
+            ),
+            upper_bound_limited_observations=sum(
+                h['upper_bound_limited']
+                for h in included
+            )
+        )
+
+    else:
+
+        row['mean_horizon_s'] = latency
+        row['minimum_horizon_s'] = latency
+        row['maximum_horizon_s'] = latency
+        row['final_horizon_s'] = latency
+
+    save(out/'summary.csv',[row])
+    print(row,flush=True)
     checks=dict(mission=result['status']=='SUCCESS',waypoints=tuple(active.arrivals)==TARGETS and len(result['arrivals'])==len(TARGETS) and all(a['error_m']<=2 for a in result['arrivals']),deadline=result['time_s']<=DEADLINE+1e-7,battery=abs(b['energy_balance_error_wh'])<1e-7 and 0<=b['soc_percent']<=100 and math.isclose(result['net_wh'],800-b['remaining_energy_wh'],abs_tol=1e-7),identity=active.vessel is vessel and vessel.battery is battery,activation=counts['ACCEPTED']>=1,concurrency=row['planning_steps']>0,steps=all(0<=s['dt']<=.1+1e-8 for s in steps),pacing=result['wall_seconds']>=result['simulation_seconds']-.15,errors=counts['ERROR']==0)
+    if adaptive:
+
+        checks.update(
+            latency_learning=(
+                len(included)>0
+                and estimator['observations']==len(included)
+            ),
+            bounded_horizons=all(
+                3.-1e-8 <= h['used_horizon_s'] <= 25.+1e-8
+                and
+                3.-1e-8 <= h['next_horizon_s'] <= 25.+1e-8
+                for h in history
+            ),
+            latency_diagnostics=(
+                len(history)>0
+                and len({
+                    h['request_id'] for h in history
+                })==len(history)
+            ),
+            forecast_activation_identity=all(
+                e['forecast_revision']
+                == e['current_forecast_revision']
+                for e in result['events']
+                if e['status']=='ACCEPTED'
+            )
+        )
+
     print('Checks:',checks,flush=True)
     return row,all(checks.values())
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('--scenario',choices=['stationary_field','shifting_field','both'],default='stationary_field'); p.add_argument('--latency',type=float,default=15.); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('--scenario',choices=['stationary_field','shifting_field','both'],default='stationary_field'); p.add_argument('--latency',type=float,default=15.); p.add_argument(
+        '--adaptive',
+        action='store_true',
+        help='Enable adaptive MPC prediction horizons'
+    ); a=p.parse_args()
     if not 0<a.latency<30: p.error('latency must be between 0 and 30 seconds')
+    if a.adaptive and not 3<=a.latency<=25:
+        p.error(
+            'Adaptive initial latency must be between '
+            '3 and 25 seconds'
+        )
+
     assert forecast('shifting_field',149.9).center==-30 and forecast('shifting_field',150).center==30
     rows=[]; passed=True
     for scenario in ('stationary_field','shifting_field') if a.scenario=='both' else (a.scenario,):
-        row,ok=run(scenario,a.latency); rows.append(row); passed &= ok
-    save(Path('data/async_spatial_regression')/('comparison_'+a.scenario+'.csv'),rows)
+        row,ok=run(scenario,a.latency,adaptive=a.adaptive); rows.append(row); passed &= ok
+    save(output_root(a.adaptive)/('comparison_'+a.scenario+'.csv'),rows)
     print('ALL ASYNC SPATIAL REGRESSION CHECKS PASSED' if passed else 'ASYNC SPATIAL REGRESSION REQUIRES REVIEW',flush=True)
     raise SystemExit(0 if passed else 1)
