@@ -33,6 +33,13 @@ class AsyncMPCSupervisor:
             raise ValueError('Invalid scheduling settings')
 
         self.worker = worker
+
+        self.recovery_aware = callable(
+            getattr(worker, 'can_submit', None)
+        )
+
+        self.last_worker_state = None
+
         self.deadline = deadline
         self.interval = interval
         self.latency = latency
@@ -199,6 +206,52 @@ class AsyncMPCSupervisor:
             )
         ))
 
+    def observe_worker_state(self, t):
+
+        if not self.recovery_aware:
+            return None
+
+        state = self.worker.state
+
+        if state != self.last_worker_state:
+
+            previous = self.last_worker_state
+
+            self.last_worker_state = state
+
+            self.record(
+                t,
+                'WORKER_STATE',
+                f'{previous} -> {state}'
+            )
+
+            if (
+                state == 'IDLE'
+                and previous in (
+                    'RECOVERING',
+                    'COOLDOWN'
+                )
+            ):
+
+                self.next_plan = t
+
+                self.record(
+                    t,
+                    'WORKER_RECOVERED',
+                    'Fresh replanning enabled'
+                )
+
+            elif state in ('EXHAUSTED', 'CLOSED'):
+
+                self.record(
+                    t,
+                    'DEGRADED',
+                    f'Planning worker {state}'
+                )
+
+        return state
+
+
     def tick(self, active, wind, mission_version):
 
         t = active.vessel.time
@@ -250,6 +303,32 @@ class AsyncMPCSupervisor:
                 )
 
                 self.candidate = None
+
+        # Recovery must progress even when the failed
+        # request has already been removed.
+
+        if (
+            self.recovery_aware
+            and self.pending is None
+        ):
+
+            unexpected = self.worker.poll()
+
+            if unexpected is not None:
+
+                self.record(
+                    t,
+                    'REJECTED',
+                    'Result without outstanding request',
+                    request_id=unexpected.get(
+                        'request_id'
+                    ),
+                    forecast_revision=unexpected.get(
+                        'forecast_revision'
+                    )
+                )
+
+        self.observe_worker_state(t)
 
         # Always drain outstanding background work.
         if self.pending is not None:
@@ -306,7 +385,34 @@ class AsyncMPCSupervisor:
                     )
                 )
 
-                if not identity_valid:
+                worker_failure = (
+                    self.recovery_aware
+                    and result.get('status') in (
+                        'TIMEOUT',
+                        'ERROR'
+                    )
+                )
+
+                if worker_failure:
+
+                    self.record(
+                        t,
+                        'WORKER_TIMEOUT'
+                        if result.get('status') == 'TIMEOUT'
+                        else 'WORKER_ERROR',
+                        result.get('reason')
+                        or 'Background worker failure',
+                        request_id=rid,
+                        forecast_revision=requested_revision
+                    )
+
+                    # Preserve the active navigation route.
+                    # Never activate the failed result.
+
+                    self.candidate = None
+                    self.next_plan = t
+
+                elif not identity_valid:
 
                     self.record(
                         t,
@@ -352,6 +458,8 @@ class AsyncMPCSupervisor:
                         request_id=rid,
                         forecast_revision=requested_revision
                     )
+
+        worker_state = self.observe_worker_state(t)
 
         # Never activate a route after mission termination.
         if (
@@ -423,6 +531,26 @@ class AsyncMPCSupervisor:
 
         self.state = 'IDLE'
 
+        if self.recovery_aware:
+
+            if worker_state in ('EXHAUSTED', 'CLOSED'):
+
+                self.state = 'DEGRADED'
+
+                return self.state
+
+            if not self.worker.can_submit():
+
+                self.state = (
+                    'RECOVERING'
+                    if worker_state == 'RECOVERING'
+                    else 'COOLDOWN'
+                    if worker_state == 'COOLDOWN'
+                    else 'WORKER_UNAVAILABLE'
+                )
+
+                return self.state
+
         # Select the horizon for this request only.
         selected_horizon = self.prediction_horizon
 
@@ -459,6 +587,30 @@ class AsyncMPCSupervisor:
                     repr(exc),
                     forecast_revision=revision
                 )
+
+                if self.recovery_aware:
+
+                    worker_state = (
+                        self.observe_worker_state(t)
+                    )
+
+                    if worker_state in (
+                        'RECOVERING',
+                        'COOLDOWN',
+                        'EXHAUSTED',
+                        'CLOSED'
+                    ):
+
+                        self.next_plan = t
+
+                        self.state = (
+                            'DEGRADED'
+                            if worker_state in (
+                                'EXHAUSTED',
+                                'CLOSED'
+                            )
+                            else worker_state
+                        )
 
                 return self.state
 
