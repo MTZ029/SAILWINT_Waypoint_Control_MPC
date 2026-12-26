@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 from future_state_predictor import ActiveNavigation, Leg
 from waypoint_guidance_advanced import WaypointGuidance
+from numerical_state_equivalence import equivalent_signatures
 
 @dataclass(frozen=True)
 class Policy:
@@ -74,13 +75,38 @@ def prepare(active, predicted, request, result, wind, mission_version, expected_
     return dict(status='ACCEPT',reason='',signature=signature(active),candidate=candidate,mission_version=mission_version,request_id=request.request_id,arrival_time=trial.vessel.time,final_energy_wh=trial.vessel.battery.energy_wh,errors=errors)
 
 
+
 def activate(active, decision, mission_version, request_id):
-    """Atomic in single-owner navigation loop; reject if state changed during validation."""
-    if decision.get('status')!='ACCEPT' or decision['mission_version']!=mission_version or decision['request_id']!=request_id or signature(active)!=decision['signature']:
+    """Atomic simulation-only activation with numerical equivalence."""
+
+    if decision.get('status') != 'ACCEPT':
         return False
-    candidate=decision['candidate']; g=candidate.guidance
-    # Keep actual vessel and battery history, not the cloned objects.
-    g=deepcopy(g); g.vessel=active.vessel
-    if g.controller is not None: g.controller.vessel=active.vessel
-    active.legs=candidate.legs; active.index=0; active.guidance=g
+
+    if decision['mission_version'] != mission_version:
+        return False
+
+    if decision['request_id'] != request_id:
+        return False
+
+    if not equivalent_signatures(
+        signature(active),
+        decision['signature']
+    ):
+        return False
+
+    candidate = decision['candidate']
+    g = candidate.guidance
+
+    # Preserve the actual vessel and battery history.
+    g = deepcopy(g)
+    g.vessel = active.vessel
+
+    if g.controller is not None:
+        g.controller.vessel = active.vessel
+
+    active.legs = candidate.legs
+    active.index = 0
+    active.guidance = g
+
     return True
+
