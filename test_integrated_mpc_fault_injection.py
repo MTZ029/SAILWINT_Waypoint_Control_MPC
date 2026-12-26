@@ -103,7 +103,8 @@ def run_experiment(scenario):
         "nominal": None,
         "stall": "STALL",
         "exception": "EXCEPTION",
-        "crash": "CRASH"
+        "crash": "CRASH",
+        "exhaustion": None
     }
 
     fault_mode = fault_modes[scenario]
@@ -113,6 +114,14 @@ def run_experiment(scenario):
         if fault_mode is None
         else ((1, fault_mode),)
     )
+
+    if scenario == "exhaustion":
+
+        faults = (
+            (1, "STALL"),
+            (2, "EXCEPTION"),
+            (3, "CRASH")
+        )
 
     expected_worker_status = (
         "TIMEOUT"
@@ -139,6 +148,8 @@ def run_experiment(scenario):
 
     vessel = active.vessel
     battery = vessel.battery
+
+    original_legs = tuple(active.legs)
 
     targets = tuple(
         leg.end
@@ -244,6 +255,18 @@ def run_experiment(scenario):
         for step in steps
     )
 
+    degraded_steps = sum(
+        step["supervisor_state"] == "DEGRADED"
+        and step["dt"] > 0
+        for step in steps
+    )
+
+    degraded_seconds = sum(
+        step["dt"]
+        for step in steps
+        if step["supervisor_state"] == "DEGRADED"
+    )
+
     summary = dict(
         scenario=scenario,
         status=result["status"],
@@ -278,6 +301,12 @@ def run_experiment(scenario):
         navigation_steps=len(steps),
         planning_steps=planning_steps,
         recovery_steps=recovery_steps,
+        degraded_steps=degraded_steps,
+        degraded_seconds=degraded_seconds,
+        final_worker_state=worker_summary["state"],
+        recovery_exhausted=worker_summary[
+            "recovery_exhausted"
+        ],
         max_compute_s=max(
             s["compute_seconds"]
             for s in steps
@@ -430,10 +459,20 @@ def run_experiment(scenario):
         planning_steps > 0
     )
 
-    check(
-        "At least one genuine MPC route activated",
-        len(accepted_ids) >= 1
-    )
+    if scenario == "exhaustion":
+
+        check(
+            "No MPC route activated during exhaustion",
+            not accepted_ids
+            and counts["ACCEPTED"] == 0
+        )
+
+    else:
+
+        check(
+            "At least one genuine MPC route activated",
+            len(accepted_ids) >= 1
+        )
 
     check(
         "Unique submitted request identities",
@@ -516,6 +555,221 @@ def run_experiment(scenario):
                 row["mode"] == "NORMAL"
                 for row in process_records
             )
+        )
+
+    elif scenario == "exhaustion":
+
+        check(
+            "Exactly three requests submitted",
+            submitted_ids == [1, 2, 3]
+        )
+
+        check(
+            "Exactly three worker failures",
+            worker_summary["total_failures"] == 3
+            and failed_ids == {1, 2, 3}
+        )
+
+        check(
+            "One timeout and two worker errors",
+            counts["WORKER_TIMEOUT"] == 1
+            and counts["WORKER_ERROR"] == 2
+            and worker_summary["total_timeouts"] == 1
+        )
+
+        check(
+            "Consecutive failure limit reached",
+            worker_summary["consecutive_failures"] == 3
+        )
+
+        check(
+            "Recovery exhaustion detected",
+            worker_summary["recovery_exhausted"]
+            and worker_summary["state"] == "EXHAUSTED"
+        )
+
+        check(
+            "No successful worker computations",
+            worker_summary["total_completions"] == 0
+        )
+
+        check(
+            "Exactly three pool replacements",
+            worker_summary["generation"] == 3
+            and sum(
+                row["status"] == "RECOVERY_STARTED"
+                for row in worker_events
+            ) == 3
+            and sum(
+                row["status"] == "RECOVERY_COMPLETED"
+                for row in worker_events
+            ) == 3
+        )
+
+        check(
+            "Only two recoveries enable fresh planning",
+            counts["WORKER_RECOVERED"] == 2
+        )
+
+        check(
+            "No worker management failure",
+            worker_summary["fatal_error"] is None
+            and not any(
+                row["status"] == "RECOVERY_FAILED"
+                for row in worker_events
+            )
+        )
+
+        check(
+            "All three injected faults executed",
+            [
+                (row["request_id"], row["mode"])
+                for row in process_records
+            ] == [
+                (1, "STALL"),
+                (2, "EXCEPTION"),
+                (3, "CRASH")
+            ]
+        )
+
+        check(
+            "Each failed request used a different process",
+            len({
+                row["pid"]
+                for row in process_records
+            }) == 3
+        )
+
+        check(
+            "Every retry used a fresh navigation snapshot",
+            all(
+                first["source_time"] < second["source_time"]
+                for first, second in zip(
+                    process_records,
+                    process_records[1:]
+                )
+            )
+        )
+
+        failure_events = [
+            row
+            for row in worker_events
+            if row["status"] in ("TIMEOUT", "ERROR")
+        ]
+
+        expected_failures = [
+            (1, "TIMEOUT", "Hard worker timeout exceeded"),
+            (2, "ERROR", "Intentional MPC pipeline exception"),
+            (3, "ERROR", "BrokenProcessPool")
+        ]
+
+        check(
+            "All failure classifications verified",
+            len(failure_events) == 3
+            and all(
+                event["request_id"] == rid
+                and event["status"] == status
+                and reason in event["reason"]
+                for event, (rid, status, reason) in zip(
+                    failure_events,
+                    expected_failures
+                )
+            )
+        )
+
+        degraded_events = [
+            event
+            for event in events
+            if event["status"] == "DEGRADED"
+        ]
+
+        check(
+            "Supervisor entered degraded mode exactly once",
+            len(degraded_events) == 1
+        )
+
+        degraded_at = degraded_events[0]["time_s"]
+
+        check(
+            "No new requests after recovery exhaustion",
+            not any(
+                event["status"] == "SUBMITTED"
+                and event["time_s"] >= degraded_at
+                for event in events
+            )
+        )
+
+        check(
+            "Navigation continued during recovery",
+            recovery_steps > 0
+        )
+
+        check(
+            "Navigation continued in degraded mode",
+            degraded_steps > 0
+            and degraded_seconds > 0
+        )
+
+        check(
+            "Degraded navigation persisted until termination",
+            all(
+                row["supervisor_state"] == "DEGRADED"
+                for row in steps
+                if row["time_s"] >= degraded_at
+            )
+        )
+
+        check(
+            "Original navigation route preserved",
+            tuple(active.legs) == original_legs
+        )
+
+        check(
+            "Mission completed after entering degraded mode",
+            result["time_s"] > degraded_at
+            and result["status"] == "SUCCESS"
+        )
+
+        check(
+            "All three failure latencies recorded",
+            [
+                row["request_id"]
+                for row in latency_history
+            ] == [1, 2, 3]
+        )
+
+        check(
+            "All failed computations excluded from learning",
+            all(
+                not row["included"]
+                for row in latency_history
+            )
+        )
+
+        check(
+            "Prediction horizon remained unchanged",
+            all(
+                math.isclose(
+                    row["previous_horizon_s"],
+                    5.,
+                    rel_tol=0.,
+                    abs_tol=1e-10
+                )
+                and math.isclose(
+                    row["next_horizon_s"],
+                    5.,
+                    rel_tol=0.,
+                    abs_tol=1e-10
+                )
+                for row in latency_history
+            )
+        )
+
+        check(
+            "No outstanding worker request remains",
+            not worker_summary["busy"]
+            and worker_summary["request_id"] is None
+            and outstanding is None
         )
 
     else:
@@ -712,6 +966,7 @@ def main():
             "stall",
             "exception",
             "crash",
+            "exhaustion",
             "both",
             "all"
         ),
@@ -726,7 +981,8 @@ def main():
             "nominal",
             "stall",
             "exception",
-            "crash"
+            "crash",
+            "exhaustion"
         )
 
     elif args.scenario == "both":
