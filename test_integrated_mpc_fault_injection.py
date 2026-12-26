@@ -99,10 +99,25 @@ def run_experiment(scenario):
 
     markers.mkdir()
 
+    fault_modes = {
+        "nominal": None,
+        "stall": "STALL",
+        "exception": "EXCEPTION",
+        "crash": "CRASH"
+    }
+
+    fault_mode = fault_modes[scenario]
+
     faults = (
         ()
-        if scenario == "nominal"
-        else ((1, "STALL"),)
+        if fault_mode is None
+        else ((1, fault_mode),)
+    )
+
+    expected_worker_status = (
+        "TIMEOUT"
+        if scenario == "stall"
+        else "ERROR"
     )
 
     task = FaultInjectingTask(
@@ -506,21 +521,30 @@ def run_experiment(scenario):
     else:
 
         check(
-            "Exactly one injected timeout",
-            counts["WORKER_TIMEOUT"] == 1
-            and worker_summary["total_timeouts"] == 1
+            "Exactly one injected worker failure",
+            worker_summary["total_failures"] == 1
         )
 
         check(
-            "Timeout belongs to first request",
+            "Correct failure classification",
+            counts["WORKER_TIMEOUT"]
+            == int(scenario == "stall")
+            and counts["WORKER_ERROR"]
+            == int(scenario != "stall")
+            and worker_summary["total_timeouts"]
+            == int(scenario == "stall")
+        )
+
+        check(
+            "Failure belongs to first request",
             failed_ids == {1}
         )
 
         check(
-            "Actual stall executed in child process",
+            "Actual injected fault executed in child process",
             any(
                 row["request_id"] == 1
-                and row["mode"] == "STALL"
+                and row["mode"] == fault_mode
                 for row in process_records
             )
         )
@@ -538,8 +562,43 @@ def run_experiment(scenario):
         )
 
         check(
-            "Replacement worker generation recorded",
-            worker_summary["generation"] >= 1
+            "Exactly one replacement generation",
+            worker_summary["generation"] == 1
+        )
+
+        failure_events = [
+            event
+            for event in worker_events
+            if event["status"] in (
+                "TIMEOUT",
+                "ERROR"
+            )
+        ]
+
+        check(
+            "Exactly one recorded failure event",
+            len(failure_events) == 1
+        )
+
+        failure_reason = failure_events[0]["reason"]
+
+        expected_reason = {
+            "stall": "Hard worker timeout exceeded",
+            "exception": "Intentional MPC pipeline exception",
+            "crash": "BrokenProcessPool"
+        }[scenario]
+
+        check(
+            "Specific injected failure reason verified",
+            expected_reason in failure_reason
+        )
+
+        check(
+            "Exactly one completed pool replacement",
+            sum(
+                event["status"] == "RECOVERY_COMPLETED"
+                for event in worker_events
+            ) == 1
         )
 
         check(
@@ -564,16 +623,50 @@ def run_experiment(scenario):
             )
         )
 
+        failed_process = next(
+            row
+            for row in process_records
+            if row["request_id"] == 1
+        )
+
+        recovered_processes = [
+            row
+            for row in process_records
+            if row["request_id"] in accepted_ids
+            and row["request_id"] > 1
+        ]
+
         check(
             "Replacement process has a different PID",
-            len(summary["process_ids"]) >= 2
+            bool(recovered_processes)
+            and all(
+                row["pid"] != failed_process["pid"]
+                for row in recovered_processes
+            )
+        )
+
+        check(
+            "Accepted replacement uses fresh snapshot",
+            all(
+                row["source_time"]
+                > failed_process["source_time"]
+                for row in recovered_processes
+            )
+        )
+
+        check(
+            "Accepted replacement executes normal MPC",
+            all(
+                row["mode"] == "NORMAL"
+                for row in recovered_processes
+            )
         )
 
         check(
             "Failure latency explicitly excluded",
             any(
                 row["request_id"] == 1
-                and row["worker_status"] == "TIMEOUT"
+                and row["worker_status"] == expected_worker_status
                 and not row["included"]
                 for row in latency_history
             )
@@ -614,17 +707,40 @@ def main():
 
     parser.add_argument(
         "--scenario",
-        choices=("nominal", "stall", "both"),
+        choices=(
+            "nominal",
+            "stall",
+            "exception",
+            "crash",
+            "both",
+            "all"
+        ),
         default="nominal"
     )
 
     args = parser.parse_args()
 
-    scenarios = (
-        ("nominal", "stall")
-        if args.scenario == "both"
-        else (args.scenario,)
-    )
+    if args.scenario == "all":
+
+        scenarios = (
+            "nominal",
+            "stall",
+            "exception",
+            "crash"
+        )
+
+    elif args.scenario == "both":
+
+        scenarios = (
+            "nominal",
+            "stall"
+        )
+
+    else:
+
+        scenarios = (
+            args.scenario,
+        )
 
     summaries = [
         run_experiment(scenario)
