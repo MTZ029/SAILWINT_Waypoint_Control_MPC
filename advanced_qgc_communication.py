@@ -34,6 +34,9 @@ class AdvancedCommunication:
         self.budget_exhaustions = 0
         self.connection_interruptions = 0
         self.upload_timeouts = 0
+        self._initial_upload_expirations = getattr(
+            self.receiver, "total_upload_expirations", None
+        )
         self.maximum_iteration_s = 0.0
 
     @property
@@ -87,8 +90,16 @@ class AdvancedCommunication:
                 if processed == self.maximum_messages:
                     self.budget_exhaustions += 1
 
-                if self.receiver.tick():
-                    self.upload_timeouts += 1
+                expired = self.receiver.tick()
+
+                if self._initial_upload_expirations is None:
+                    if expired:
+                        self.upload_timeouts += 1
+                else:
+                    self.upload_timeouts = (
+                        self.receiver.total_upload_expirations
+                        - self._initial_upload_expirations
+                    )
 
             status = self.coordinator.tick()
 

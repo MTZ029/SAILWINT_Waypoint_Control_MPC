@@ -92,6 +92,7 @@ class AdvancedMissionReceiver:
         self.total_request_retries = 0
         self.total_ack_replays = 0
         self.retry_exhaustions = 0
+        self.total_upload_expirations = 0
 
     def _ack(self, source, result, mission_type=0):
         self.connection.mav.mission_ack_send(
@@ -132,9 +133,15 @@ class AdvancedMissionReceiver:
 
     @staticmethod
     def _item_signature(item):
-        """Compare payload fields, not MAVLink packet sequence numbers."""
+        """Compare payload fields, including independently decoded NaNs."""
+
+        def normalize(value):
+            if isinstance(value, float) and math.isnan(value):
+                return ("MAVLINK_NAN",)
+            return value
+
         return tuple(
-            getattr(item, field)
+            normalize(getattr(item, field))
             for field in (
                 "target_system",
                 "target_component",
@@ -187,6 +194,7 @@ class AdvancedMissionReceiver:
             "total_request_retries": self.total_request_retries,
             "total_ack_replays": self.total_ack_replays,
             "retry_exhaustions": self.retry_exhaustions,
+            "total_upload_expirations": self.total_upload_expirations,
             "ack_replay_available": self._ack_replay is not None,
         }
 
@@ -216,6 +224,7 @@ class AdvancedMissionReceiver:
         now = self.clock()
 
         if now - self.last_activity >= self.upload_timeout:
+            self.total_upload_expirations += 1
             self._reject(
                 self.upload_source,
                 self.M.MAV_MISSION_OPERATION_CANCELLED,
@@ -229,6 +238,7 @@ class AdvancedMissionReceiver:
         ):
             if self.request_retries >= self.maximum_request_retries:
                 self.retry_exhaustions += 1
+                self.total_upload_expirations += 1
 
                 self._reject(
                     self.upload_source,
