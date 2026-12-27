@@ -8,6 +8,8 @@ from concurrent.futures import (
 from multiprocessing import get_context
 from time import perf_counter
 from copy import deepcopy
+from threading import Thread
+from math import isfinite
 
 from worker_timeout_policy import (
     WorkerTimeoutParameters,
@@ -23,12 +25,62 @@ def create_process_pool():
     )
 
 
+def shutdown_process_pool(pool, force=False):
+
+    if pool is None:
+        return
+
+    # Python 3.14 kill_workers() uses shutdown(wait=False).
+    # Retain the manager-thread reference before that call.
+
+    manager_thread = getattr(
+        pool,
+        "_sailwint_shutdown_manager",
+        None
+    )
+
+    if manager_thread is None:
+
+        manager_thread = getattr(
+            pool,
+            "_executor_manager_thread",
+            None
+        )
+
+        pool._sailwint_shutdown_manager = manager_thread
+
+    if force:
+
+        pool.kill_workers()
+
+    else:
+
+        pool.shutdown(
+            wait=True,
+            cancel_futures=True
+        )
+
+    if manager_thread is not None:
+
+        manager_thread.join()
+
+        if manager_thread.is_alive():
+
+            raise RuntimeError(
+                "Process executor manager still alive"
+            )
+
+    pool._sailwint_shutdown_manager = None
+
+
 def replace_process_pool(old_pool):
 
     # Executed exclusively in the management thread.
-    # Python 3.14 public process termination API.
 
-    old_pool.kill_workers()
+    shutdown_process_pool(
+        old_pool,
+        force=True
+    )
 
     return create_process_pool()
 
@@ -60,6 +112,11 @@ class RecoverableProcessWorker:
         self._recovery = None
 
         self._closed = False
+        self._closing = False
+        self._cleanup_thread = None
+        self._cleanup_error = None
+        self._cleanup_complete = False
+        self._recovery_pool = None
         self._fatal_error = None
 
         self.generation = 0
@@ -80,6 +137,9 @@ class RecoverableProcessWorker:
 
         if self._closed:
             return "CLOSED"
+
+        if self._closing:
+            return "CLOSING"
 
         if self._recovery is not None:
             return "RECOVERING"
@@ -103,6 +163,12 @@ class RecoverableProcessWorker:
         return self.state == "IDLE"
 
     def submit(self, job):
+
+        if self._closing or self._closed:
+
+            raise RuntimeError(
+                f"Worker unavailable: {self.state}"
+            )
 
         self._collect_recovery()
 
@@ -177,6 +243,8 @@ class RecoverableProcessWorker:
 
         old_pool = self._pool
 
+        self._recovery_pool = old_pool
+
         self._pool = None
 
         self._record(
@@ -195,6 +263,8 @@ class RecoverableProcessWorker:
         except Exception as exc:
 
             self._pool = old_pool
+
+            self._recovery_pool = None
 
             self._fatal_error = repr(exc)
 
@@ -229,6 +299,8 @@ class RecoverableProcessWorker:
             )
 
             return
+
+        self._recovery_pool = None
 
         self.generation += 1
 
@@ -279,7 +351,7 @@ class RecoverableProcessWorker:
 
     def poll(self):
 
-        if self._closed:
+        if self._closing or self._closed:
             return None
 
         self._collect_recovery()
@@ -374,49 +446,154 @@ class RecoverableProcessWorker:
             **self.watchdog.get_summary()
         )
 
-    def close(self):
-
-        if self._closed:
-            return
-
-        self._closed = True
+    def _cleanup_resources(self):
 
         try:
 
-            # Shutdown is intentionally outside
-            # the real-time navigation loop.
+            # Recovery owns the old pool until its
+            # management operation has completed.
 
             if self._recovery is not None:
 
                 future = self._recovery
 
-                self._recovery = None
+                try:
 
-                self._pool = future.result()
+                    replacement_pool = future.result()
 
-            if self._pool is not None:
+                except Exception as exc:
 
-                if self._future is not None:
+                    self._fatal_error = repr(exc)
 
-                    self._pool.kill_workers()
+                    self._record(
+                        "RECOVERY_FAILED",
+                        reason=self._fatal_error
+                    )
+
+                    # Keep the old pool for cleanup.
 
                 else:
 
-                    self._pool.shutdown(
-                        wait=True,
-                        cancel_futures=True
-                    )
+                    self._pool = replacement_pool
 
-        finally:
+                    # Successful recovery has already
+                    # confirmed old executor cleanup.
 
-            self._future = None
-            self._job = None
-            self._pool = None
+                    self._recovery_pool = None
+
+                self._recovery = None
+
+            # Handle a failed recovery without losing
+            # the original process pool.
+
+            if self._recovery_pool is not None:
+
+                shutdown_process_pool(
+                    self._recovery_pool,
+                    force=True
+                )
+
+                self._recovery_pool = None
+
+            # Shut down the current optimizer pool.
+
+            if self._pool is not None:
+
+                shutdown_process_pool(
+                    self._pool,
+                    force=self._future is not None
+                )
+
+                self._pool = None
+
+            # Recovery manager must also be stopped.
 
             self._manager.shutdown(
                 wait=True,
                 cancel_futures=True
             )
+
+            # Discard unpublished optimization results.
+
+            self._future = None
+            self._job = None
+
+            # Shutdown is cancellation, not a successful
+            # optimization or a watchdog timeout.
+
+            if self.watchdog.busy:
+
+                self.watchdog._clear_request()
+
+            self._cleanup_complete = True
+
+        except BaseException as exc:
+
+            # Preserve remaining ownership.
+            # A subsequent close can retry cleanup.
+
+            self._cleanup_error = repr(exc)
+
+    def close(self, timeout=None):
+
+        # None preserves the original blocking API.
+        # Explicit finite timeouts bound caller waiting.
+
+        if timeout is not None:
+
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not isfinite(timeout)
+                or timeout < 0
+            ):
+
+                raise ValueError("Invalid shutdown timeout")
+
+        if self._closed:
+            return True
+
+        self._closing = True
+
+        if (
+            self._cleanup_thread is None
+            or (
+                not self._cleanup_thread.is_alive()
+                and not self._cleanup_complete
+            )
+        ):
+
+            self._cleanup_error = None
+
+            self._cleanup_thread = Thread(
+                target=self._cleanup_resources,
+                name="optimizer-cleanup",
+                daemon=False
+            )
+
+            self._cleanup_thread.start()
+
+        self._cleanup_thread.join(timeout=timeout)
+
+        if self._cleanup_thread.is_alive():
+
+            return False
+
+        if not self._cleanup_complete:
+
+            raise RuntimeError(
+                "Optimizer cleanup failed: "
+                + str(self._cleanup_error)
+            )
+
+        self._cleanup_thread = None
+
+        self._closed = True
+        self._closing = False
+
+        self._record("CLOSED")
+
+        return True
 
     def __enter__(self):
 
