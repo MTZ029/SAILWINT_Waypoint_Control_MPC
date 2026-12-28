@@ -1,4 +1,4 @@
-﻿"""Single-owner nonblocking communication service for advanced MPC."""
+"""Single-owner nonblocking communication service for advanced MPC."""
 
 import math
 import time
@@ -15,6 +15,7 @@ class AdvancedCommunication:
         maximum_messages=64,
         clock=time.monotonic,
         command_handler=None,
+        route_publisher=None,
     ):
         if type(maximum_messages) is not int or maximum_messages <= 0:
             raise ValueError("Invalid message budget")
@@ -36,6 +37,14 @@ class AdvancedCommunication:
                 )
 
         self.command_handler = command_handler
+
+        self.route_publisher = route_publisher
+        self.route_fault = None
+        self.route_errors = 0
+        self.route_updates = 0
+        self.route_last_result = None
+        self.route_publisher_closed = False
+        self._route_terminal_generation = None
         self.command_fault = None
         self.lifecycle_fault = None
         self.lifecycle_shutdowns = 0
@@ -141,6 +150,129 @@ class AdvancedCommunication:
 
         return True
 
+    def _record_route_error(self, reason):
+
+        self.route_errors += 1
+        self.route_fault = str(reason)
+
+    def _update_route(self):
+
+        publisher = self.route_publisher
+
+        if publisher is None or self.route_publisher_closed:
+            return
+
+        try:
+
+            coordinator = self.coordinator
+            generation = coordinator.generation
+            status = coordinator.status
+
+            terminal_states = (
+                "SUCCESS", "FAILED", "ABORTED",
+                "ERROR", "CLOSING", "CLOSED",
+            )
+
+            active_states = ("RUNNING", "PAUSED")
+
+            origin = None
+
+            snapshot = {
+                "simulation_only": True,
+                "status": status,
+            }
+
+            if self.closing:
+
+                snapshot["status"] = "CLOSING"
+
+            elif status in terminal_states:
+
+                self._route_terminal_generation = generation
+
+            elif (
+                coordinator.upload is None
+                or coordinator.backend_generation != generation
+            ):
+
+                snapshot["status"] = (
+                    "IDLE"
+                    if coordinator.upload is None
+                    else "REPLACING"
+                )
+
+            elif status in active_states:
+
+                if self._route_terminal_generation == generation:
+
+                    snapshot["status"] = "IDLE"
+
+                else:
+
+                    cached = coordinator.get_state()
+
+                    cached_status = cached["status"]
+
+                    if cached.get("simulation_only") is not True:
+                        raise ValueError(
+                            "Non-simulation route snapshot"
+                        )
+
+                    if cached_status in terminal_states:
+
+                        self._route_terminal_generation = generation
+
+                        snapshot["status"] = cached_status
+
+                    elif cached_status == status:
+
+                        snapshot = cached
+
+                        origin = coordinator.upload.config.origin
+
+                    else:
+
+                        # Do not publish a cached route whose
+                        # lifecycle disagrees with the coordinator.
+                        snapshot["status"] = "IDLE"
+
+            result = publisher.update(
+                snapshot,
+                generation,
+                origin,
+            )
+
+            self.route_updates += 1
+            self.route_last_result = result
+
+            if result in ("FAILED", "INVALID", "STALE", "CLOSED"):
+
+                self._record_route_error(
+                    f"Route publisher returned {result}"
+                )
+
+        except Exception as exc:
+
+            self._record_route_error(repr(exc))
+
+    def _close_route_publisher(self):
+
+        if (
+            self.route_publisher is None
+            or self.route_publisher_closed
+        ):
+            return
+
+        try:
+
+            self.route_publisher.close()
+
+            self.route_publisher_closed = True
+
+        except Exception as exc:
+
+            self._record_route_error(repr(exc))
+
     def step(self):
         """Process a bounded message batch and advance the coordinator."""
         if self.closed:
@@ -225,9 +357,13 @@ class AdvancedCommunication:
                             self.command_fault = (
                                 "Backend closed with unresolved commands"
                             )
+                        self._close_route_publisher()
                         return "ERROR"
 
+            self._update_route()
+
             if self.closing and status == "CLOSED":
+                self._close_route_publisher()
                 self.connection.close()
                 self.closed = True
 
@@ -248,6 +384,8 @@ class AdvancedCommunication:
             return
 
         self.closing = True
+
+        self._close_route_publisher()
 
         if self.command_handler is not None:
             self.command_handler.request_shutdown()
@@ -308,6 +446,12 @@ class AdvancedCommunication:
             "command_fault": self.command_fault,
             "lifecycle_fault": self.lifecycle_fault,
             "lifecycle_shutdowns": self.lifecycle_shutdowns,
+            "route_publisher_enabled": self.route_publisher is not None,
+            "route_publisher_closed": self.route_publisher_closed,
+            "route_fault": self.route_fault,
+            "route_errors": self.route_errors,
+            "route_updates": self.route_updates,
+            "route_last_result": self.route_last_result,
             "commands": (
                 self.command_handler.get_diagnostics()
                 if self.command_handler is not None
