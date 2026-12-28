@@ -274,6 +274,10 @@ class AdvancedMPCSession:
 
         state = self.controller.get_state()
 
+        if self._wind is not None and "vessel" in state:
+            vessel = state["vessel"]
+            state["wind_sample"] = dict(self._wind(vessel["x"], vessel["y"], state["time_s"]))
+
         state["waypoint_count"] = len(
             self._targets
         )

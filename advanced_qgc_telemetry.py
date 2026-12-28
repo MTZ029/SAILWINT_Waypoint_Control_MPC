@@ -66,6 +66,8 @@ def translate_snapshot(state, origin):
         candidate_pending=bool(state.get('candidate_pending', False)),
         route_activations=state.get('route_activations', 0),
         forecast_revision=state.get('forecast_revision'))
+    from advanced_physical_telemetry import enrich
+    result['telemetry'].update(enrich(state))
     result['route_state'] = dict(status=status, position=xy, targets=targets,
                                  time_s=time_s)
     if targets:

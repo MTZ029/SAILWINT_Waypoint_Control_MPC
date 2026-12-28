@@ -16,6 +16,7 @@ class AdvancedCommunication:
         clock=time.monotonic,
         command_handler=None,
         route_publisher=None,
+        telemetry_publisher=None,
     ):
         if type(maximum_messages) is not int or maximum_messages <= 0:
             raise ValueError("Invalid message budget")
@@ -38,6 +39,7 @@ class AdvancedCommunication:
 
         self.command_handler = command_handler
 
+        self.telemetry_publisher = telemetry_publisher
         self.route_publisher = route_publisher
         self.route_fault = None
         self.route_errors = 0
@@ -361,6 +363,8 @@ class AdvancedCommunication:
                         return "ERROR"
 
             self._update_route()
+            if self.telemetry_publisher is not None:
+                self.telemetry_publisher.update(self.coordinator, self.command_handler, self.closing)
 
             if self.closing and status == "CLOSED":
                 self._close_route_publisher()

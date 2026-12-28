@@ -23,7 +23,7 @@ def main():
     result = subprocess.run([sys.executable, entry.__file__, '--check'], capture_output=True, text=True, timeout=15)
     check('Guarded main executes exactly once', result.returncode == 0 and result.stdout.count('MAIN |') == 1)
     result = subprocess.run([sys.executable, entry.__file__], capture_output=True, text=True, timeout=15)
-    check('Unimplemented communication fails closed', result.returncode != 0 and 'Communication is not implemented' in result.stderr)
+    check('Explicit execution opt-in required', result.returncode != 0 and 'Explicit --run or --check required' in result.stderr)
     ctx = mp.get_context('spawn')
     receiver, sender = ctx.Pipe(duplex=False)
     child = ctx.Process(target=entry.spawn_probe, args=(sender,))
