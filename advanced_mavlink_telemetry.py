@@ -19,7 +19,7 @@ class AdvancedTelemetryPublisher:
         try:
             mode=M.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (M.MAV_MODE_FLAG_SAFETY_ARMED if armed else 0)
             active=status in ('RUNNING','PAUSED','STARTING') and not closing
-            m.heartbeat_send(M.MAV_TYPE_SURFACE_BOAT,M.MAV_AUTOPILOT_ARDUPILOTMEGA,mode,10 if status=='RUNNING' and not closing else 4,M.MAV_STATE_ACTIVE if active else M.MAV_STATE_STANDBY)
+            m.heartbeat_send(M.MAV_TYPE_SURFACE_BOAT,M.MAV_AUTOPILOT_ARDUPILOTMEGA,mode,(handler.reported_mode() if handler and hasattr(handler, 'reported_mode') and not closing else (10 if status=='RUNNING' and not closing else 4)),M.MAV_STATE_ACTIVE if active else M.MAV_STATE_STANDBY)
             if closing or coordinator.upload is None or coordinator.backend_generation!=coordinator.generation: return
             state=coordinator.get_state()
             if state.get('status')!=status or status not in ('RUNNING','PAUSED','SUCCESS','FAILED','ABORTED'): return

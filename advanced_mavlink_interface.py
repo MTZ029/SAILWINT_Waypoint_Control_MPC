@@ -44,7 +44,7 @@ def run_simulation(args):
     from advanced_qgc_dispatcher import AdvancedQGCDispatcher
     from advanced_qgc_replacement import MissionReplacementCoordinator
     from advanced_mission_protocol import AdvancedMissionReceiver
-    from advanced_mavlink_commands import AdvancedMAVLinkCommands
+    from advanced_qgc_runtime_commands import QGCRuntimeCommands
     from advanced_qgc_communication import AdvancedCommunication
     from advanced_route_publisher import AdvancedRoutePublisher
     from advanced_mavlink_telemetry import AdvancedTelemetryPublisher
@@ -59,7 +59,7 @@ def run_simulation(args):
         def settings():
             return dict(vessel_position=(args.latitude,args.longitude),initial_soc=args.soc,initial_speed_mps=1.,deadline_s=args.deadline,wind_mode='MANUAL',wind_speed=args.wind_speed,wind_direction=args.wind_direction)
         receiver=AdvancedMissionReceiver(connection,coordinator,settings,M)
-        handler=AdvancedMAVLinkCommands(connection,receiver,coordinator,M)
+        handler=QGCRuntimeCommands(connection,receiver,coordinator,M)
         route=AdvancedRoutePublisher(port=args.route_port)
         diagnostics=DiagnosticPublisher(args.diagnostics_port)
         telemetry=AdvancedTelemetryPublisher(connection,M)
