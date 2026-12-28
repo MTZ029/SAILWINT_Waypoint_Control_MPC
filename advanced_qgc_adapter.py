@@ -138,7 +138,43 @@ class AdvancedQGCAdapter:
             raise RuntimeError('No ready mission')
         p = self._prepared
         self._optimizer = self._factory()
-        self._worker = AdvancedVesselWorker(self._optimizer, interval=30., latency=15., threshold_wh=.05)
+        import os
+        from adaptive_latency import LatencyParameters
+
+        profile = os.environ.get(
+            "SAILWINT_MPC_TIMING_PROFILE", "standard"
+        ).strip().lower()
+
+        if profile == "standard":
+            timing = dict(interval=30., latency=15.)
+        elif profile == "long":
+            timing = dict(
+                interval=60.,
+                latency=35.,
+                adaptive_latency=True,
+                latency_parameters=LatencyParameters(
+                    initial_horizon=35.,
+                    minimum_horizon=3.,
+                    maximum_horizon=45.,
+                    margin=5.,
+                    replanning_interval=60.
+                )
+            )
+        else:
+            raise ValueError("Unknown MPC timing profile")
+
+        print(
+            "MPC TIMING PROFILE:", profile,
+            "| interval:", timing["interval"],
+            "| initial horizon:", timing["latency"],
+            flush=True
+        )
+
+        self._worker = AdvancedVesselWorker(
+            self._optimizer,
+            threshold_wh=.05,
+            **timing
+        )
         self._status = 'STARTING'
         return self._worker.start_mission(p.vessel, p.legs, p.config.wind, p.config.deadline_s)
 

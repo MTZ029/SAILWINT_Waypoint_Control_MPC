@@ -12,7 +12,7 @@ def optimize_trim(course, speed, wind_speed, wind_direction, initial_soc=80, dur
         raise ValueError('Invalid operating point')
     yaw_offsets = tuple(yaw_offsets)
     d= DynamicsParameters(); best=None
-    for crab in range(-60,61,2):
+    for crab in range(-15,16,1):
         h=(course+crab)%360; a=math.radians(-crab)
         u,v=speed*math.cos(a),speed*math.sin(a)
         s=VesselState(heading=h,u=u,v=v)

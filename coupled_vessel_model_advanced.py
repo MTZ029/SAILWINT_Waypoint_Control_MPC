@@ -21,7 +21,7 @@ class DynamicsParameters:
     mass: float = PARAMETERS.vessel_mass_kg
     yaw_inertia: float = 800.0
     surge_drag: float = 25.0
-    sway_drag: float = 150.0
+    sway_drag: float = 2000.0
     yaw_drag: float = 300.0  # linear Nm/(rad/s)
     thruster_offset: float = 0.75
 

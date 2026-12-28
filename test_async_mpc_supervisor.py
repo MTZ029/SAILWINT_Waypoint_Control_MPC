@@ -29,7 +29,24 @@ def advance(a,w,t):
 def main():
     a,w,p,s=setup(); p.finish(); expected=deepcopy(p.result['predicted']); before=signature(a)
     assert s.tick(a,w,1)=='WAIT_ACTIVATION'; assert signature(a)==before
-    advance(a,w,expected.vessel.time); assert signature(a)==signature(expected)
+    advance(a,w,expected.vessel.time)
+    actual_sig = signature(a)
+    predicted_sig = signature(expected)
+
+    # Preserve exact equality for all non-integral fields.
+    assert actual_sig[:7] == predicted_sig[:7]
+    assert actual_sig[7] is not None
+    assert predicted_sig[7] is not None
+    assert actual_sig[7][:3] == predicted_sig[7][:3]
+
+    # Only the controller integral permits roundoff.
+    import math
+    assert math.isclose(
+        actual_sig[7][3],
+        predicted_sig[7][3],
+        rel_tol=0.0,
+        abs_tol=1e-12
+    )
     s.tick(a,w,1); assert s.events[-1]['status']=='ACCEPTED',s.events
     assert p.count==1
     print('Early result, scheduled activation and no overlapping requests: PASSED')
