@@ -311,6 +311,8 @@ class AdvancedMPCSession:
         state.update(
 
             supervisor_state=supervisor.state,
+            prediction_horizon_s=supervisor.prediction_horizon,
+            adaptive_latency=supervisor.latency_estimator is not None,
 
             optimization_pending=(
                 supervisor.pending is not None

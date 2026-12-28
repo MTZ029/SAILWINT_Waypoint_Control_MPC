@@ -21,6 +21,7 @@ def main(argv=None):
     parser.add_argument('--port', type=int, default=14551)
     parser.add_argument('--qgc-port', type=int, default=14550)
     parser.add_argument('--route-port', type=int, default=14560)
+    parser.add_argument('--diagnostics-port', type=int, default=14561)
     parser.add_argument('--latitude', type=float, default=54.18)
     parser.add_argument('--longitude', type=float, default=12.09)
     parser.add_argument('--soc', type=float, default=80.)
@@ -49,7 +50,8 @@ def run_simulation(args):
     from advanced_mavlink_telemetry import AdvancedTelemetryPublisher
     M=mavutil.mavlink
     connection=mavutil.mavlink_connection(f'udpin:127.0.0.1:{args.port}',source_system=42,source_component=1)
-    service=None; route=None; coordinator=None
+    from advanced_mpc_diagnostics import DiagnosticPublisher
+    service=None; route=None; coordinator=None; diagnostics=None
     try:
         peer=('127.0.0.1',args.qgc_port)
         connection.clients.add(peer); connection.clients_last_alive[peer]=time.time()
@@ -59,14 +61,17 @@ def run_simulation(args):
         receiver=AdvancedMissionReceiver(connection,coordinator,settings,M)
         handler=AdvancedMAVLinkCommands(connection,receiver,coordinator,M)
         route=AdvancedRoutePublisher(port=args.route_port)
+        diagnostics=DiagnosticPublisher(args.diagnostics_port)
         telemetry=AdvancedTelemetryPublisher(connection,M)
         service=AdvancedCommunication(connection,receiver,coordinator,command_handler=handler,route_publisher=route,telemetry_publisher=telemetry)
         print('SIMULATION ONLY | ADVANCED_MPC | localhost',flush=True)
         while not service.closed:
-            service.step(); time.sleep(.005)
+            service.step(); diagnostics.update(coordinator, service.closing); time.sleep(.005)
     except KeyboardInterrupt:
         pass
     finally:
+        if diagnostics is not None:
+            diagnostics.update(coordinator, True); diagnostics.close()
         if service is not None:
             if not service.shutdown(timeout=60.): raise RuntimeError('Shutdown incomplete')
         else:

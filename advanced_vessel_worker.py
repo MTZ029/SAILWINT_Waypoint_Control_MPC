@@ -16,6 +16,7 @@ from queue import Queue, Empty
 from concurrent.futures import Future
 
 from advanced_mpc_session import AdvancedMPCSession
+from advanced_mpc_diagnostics import compact
 
 
 class AdvancedVesselWorker:
@@ -166,6 +167,7 @@ class AdvancedVesselWorker:
             prepared = self._prepare_snapshot()
 
         state, diagnostics = prepared
+        state["mpc_diagnostics"] = compact(diagnostics)
 
         state["navigation_metrics"] = (
             deepcopy(self._metrics)
