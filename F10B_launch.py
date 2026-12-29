@@ -20,7 +20,7 @@ def main():
     import tkinter as tk
     from tkinter import ttk,messagebox
     import threading
-    root=tk.Tk(); root.title('SAILWINT | Simulation launcher'); root.geometry('490x490')
+    root=tk.Tk(); root.title('SAILWINT | Simulation launcher'); root.geometry('540x620')
     fields={}
     for i,(name,default) in enumerate([('Latitude','54.18'),('Longitude','12.09'),('Deadline (s)','3600'),('Initial SOC (%)','80'),('Manual wind (m/s)','7'),('Manual wind from (deg)','270')]):
         ttk.Label(root,text=name).grid(row=i,column=0,padx=12,pady=8,sticky='w'); v=tk.StringVar(value=default); fields[name]=v; ttk.Entry(root,textvariable=v).grid(row=i,column=1,padx=12)
@@ -28,13 +28,22 @@ def main():
     ttk.Label(root,text='Weather source').grid(row=6,column=0,sticky='w',padx=12)
     refresh=tk.StringVar(value=os.environ.get('SAILWINT_WEATHER_INTERVAL','300')); ttk.Label(root,text='Refresh interval (s)').grid(row=7,column=0,sticky='w',padx=12); ttk.Entry(root,textvariable=refresh).grid(row=7,column=1)
     status=tk.StringVar(value='Controlled test uses synthetic wind changes; API continuous polls at the entered interval.'); ttk.Label(root,textvariable=status,wraplength=430).grid(row=9,column=0,columnspan=2,pady=12)
+    save_report=tk.BooleanVar(value=True); open_report=tk.BooleanVar(value=True)
+    ttk.Checkbutton(root,text='Save PDF to Desktop',variable=save_report).grid(row=10,column=0,columnspan=2,sticky='w',padx=12)
+    ttk.Checkbutton(root,text='Open PDF after completion',variable=open_report).grid(row=11,column=0,columnspan=2,sticky='w',padx=12)
+    def open_folder():
+        try:
+            from sailwint_desktop_reports import reports_folder
+            os.startfile(str(reports_folder()))
+        except Exception as exc: messagebox.showerror('Reports',str(exc))
+    ttk.Button(root,text='Open Mission Reports',command=open_folder).grid(row=12,column=0,columnspan=2,pady=12)
     def start():
         try:
             lat,lon,deadline,soc,s,d=[float(v.get()) for v in fields.values()]
             if not all(map(math.isfinite,(lat,lon,deadline,soc,s,d))) or not (-89<lat<89 and -180<=lon<=180 and deadline>10 and 0<=soc<=100 and s>=0 and 0<=d<=360): raise ValueError('Invalid configuration')
             interval=float(refresh.get())
             if not math.isfinite(interval) or interval<1: raise ValueError('Refresh interval must be at least 1 second')
-            selected=mode.get(); button.config(state='disabled'); status.set('Preparing startup...')
+            selected=mode.get(); save_flag=str(int(save_report.get())); open_flag=str(int(open_report.get())); button.config(state='disabled'); status.set('Preparing startup...')
         except Exception as e: messagebox.showerror('Configuration',str(e)); return
         def work():
             try:
@@ -52,7 +61,7 @@ def main():
                 import socket
                 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
                     sock.bind(('127.0.0.1',14551))
-                proc=subprocess.Popen([sys.executable,'-u',str(ROOT/'F10B_interactive.py'),'--run','--latitude',str(lat),'--longitude',str(lon),'--deadline',str(deadline),'--soc',str(soc),'--wind-speed',str(ws),'--wind-direction',str(wd)],cwd=ROOT,env=dict(os.environ,SAILWINT_WEATHER_MODE=selected,SAILWINT_WEATHER_FILE=str(path),SAILWINT_WEATHER_INTERVAL=str(interval)),creationflags=subprocess.CREATE_NEW_CONSOLE)
+                proc=subprocess.Popen([sys.executable,'-u',str(ROOT/'F10B_interactive.py'),'--run','--latitude',str(lat),'--longitude',str(lon),'--deadline',str(deadline),'--soc',str(soc),'--wind-speed',str(ws),'--wind-direction',str(wd)],cwd=ROOT,env=dict(os.environ,SAILWINT_WEATHER_MODE=selected,SAILWINT_WEATHER_FILE=str(path),SAILWINT_WEATHER_INTERVAL=str(interval),SAILWINT_DESKTOP_REPORT=save_flag,SAILWINT_OPEN_REPORT=open_flag),creationflags=subprocess.CREATE_NEW_CONSOLE)
                 qgc=subprocess.Popen(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(ROOT/'Launch_SAILWINT_QGC.ps1')],cwd=ROOT,creationflags=subprocess.CREATE_NEW_CONSOLE)
                 status.set(f'Launched: {ws:.2f} m/s from {wd:.0f}°. Weather saved: {path.name}. Check both consoles.')
             except Exception as e:

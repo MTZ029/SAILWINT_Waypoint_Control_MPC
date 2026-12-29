@@ -132,6 +132,11 @@ def report(folder):
             ax.set(title=title,xlabel='East [m]' if xkey=='x' else 'Simulation time [s]',ylabel=ylabel); ax.grid(alpha=.25); ax.legend(); fig.tight_layout(); pdf.savefig(fig); plt.close(fig)
     (folder/'mission_comparison.tmp.pdf').replace(folder/'mission_comparison.pdf')
     print('REPORT READY:', folder/'mission_comparison.pdf', flush=True)
+    try:
+        from sailwint_desktop_reports import deliver
+        deliver(folder/'mission_comparison.pdf')
+    except Exception as exc:
+        print('DESKTOP DELIVERY FAILED:',repr(exc),flush=True)
 
 
 def interactive(argv):
