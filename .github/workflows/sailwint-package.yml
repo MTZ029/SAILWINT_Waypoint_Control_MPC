@@ -41,11 +41,30 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $out = "$env:RUNNER_TEMP/SAILWINT_MPC"
           New-Item -ItemType Directory -Force $out,"$out/Backend","$out/Python" | Out-Null
-          $dest = "$out\QGroundControl"
-          $p = Start-Process "$env:RUNNER_TEMP/qgc-input/SAILWINT-QGC-installer.exe" -ArgumentList "/S /D=$dest" -Wait -PassThru
-          if ($p.ExitCode) { throw "Installer exit $($p.ExitCode)" }
-          $exe = @(Get-ChildItem $dest -Recurse -File -Filter QGroundControl.exe)
-          if ($exe.Count -ne 1) { throw 'Installed QGC executable not found uniquely' }
+          $dest = Join-Path $out 'QGroundControl'
+          $installer = Join-Path $env:RUNNER_TEMP 'qgc-input/SAILWINT-QGC-installer.exe'
+          # Extract the verified NSIS payload without running installation hooks.
+          $extract = Join-Path $env:RUNNER_TEMP 'qgc-extracted'
+          & 7z x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS payload extraction failed' }
+          $exe = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter QGroundControl.exe)
+          $exe | Select-Object FullName,Length | Format-List
+          if ($exe.Count -ne 1) {
+            Get-ChildItem -LiteralPath $extract -Recurse -File | Select-Object -First 100 FullName
+            throw "Expected one QGC executable in extracted payload; found $($exe.Count)"
+          }
+          $payload = $exe[0].Directory.FullName
+          if ($exe[0].Directory.Name -eq 'bin') { $payload = $exe[0].Directory.Parent.FullName }
+          Write-Host "QGC payload root: $payload"
+          robocopy $payload $dest /E /XD '$PLUGINSDIR' /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw 'QGC payload copy failed' }
+          $global:LASTEXITCODE = 0
+          $installed = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Filter QGroundControl.exe)
+          if ($installed.Count -ne 1) { throw 'Packaged QGC executable missing or ambiguous' }
+          foreach ($dll in @('Qt6Core.dll','Qt6Gui.dll')) {
+            if (-not (Get-ChildItem -LiteralPath $dest -Recurse -File -Filter $dll)) { throw "Missing QGC dependency: $dll" }
+          }
+          Write-Host "Packaged QGC: $($installed[0].FullName)"
           $base = python -c "import sys; print(sys.base_prefix)"
           robocopy $base "$out/Python" /E /XD __pycache__ site-packages /NFL /NDL /NJH /NJS /NP
           if ($LASTEXITCODE -ge 8) { throw 'Python copy failed' }
@@ -80,6 +99,7 @@ jobs:
           typing_extensions==4.16.0
           tzdata==2026.6
           '@ | Set-Content "$out/requirements-runtime.txt" -Encoding ascii
+          $env:PYTHONNOUSERSITE = "1"
           & $py -m ensurepip --upgrade
           if ($LASTEXITCODE) { throw 'ensurepip failed' }
           & $py -m pip install --disable-pip-version-check --only-binary=:all: -r "$out/requirements-runtime.txt"
@@ -119,6 +139,17 @@ jobs:
           Set-Location "$out/Backend"
           & $py -c "import sys,tkinter,numpy,pandas,matplotlib,pymavlink,psutil,httpx; import F10B_launch,F10B_interactive; print(sys.executable); print(tkinter.Tcl().eval('info patchlevel'))"
           if ($LASTEXITCODE) { throw 'Runtime import failed' }
+          $qgcExe = @(Get-ChildItem "$out/QGroundControl" -Recurse -File -Filter QGroundControl.exe)
+          if ($qgcExe.Count -ne 1) { throw 'QGC startup check: executable missing or ambiguous' }
+          $proc = Start-Process -FilePath $qgcExe[0].FullName -WorkingDirectory $qgcExe[0].DirectoryName -PassThru
+          try {
+            Start-Sleep -Seconds 15
+            $proc.Refresh()
+            if ($proc.HasExited) { throw "QGC exited during startup: $($proc.ExitCode)" }
+            Write-Host 'QGC process survived 15-second startup check'
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
           $env:SAILWINT_TEST_EVIDENCE = "$env:RUNNER_TEMP/mission-evidence"
           New-Item -ItemType Directory -Force $env:SAILWINT_TEST_EVIDENCE | Out-Null
           & $py -u test_advanced_udp_numerical_full_mission.py
