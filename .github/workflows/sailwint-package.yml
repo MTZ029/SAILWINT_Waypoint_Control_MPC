@@ -109,6 +109,8 @@ jobs:
           git archive --format=zip -o "$env:RUNNER_TEMP/backend.zip" b479667ac73eb6b75e2ddca1b02d8d9463c8776b
           if ($LASTEXITCODE) { throw 'Backend archive failed' }
           Expand-Archive "$env:RUNNER_TEMP/backend.zip" "$out/Backend" -Force
+          Copy-Item -LiteralPath "$env:GITHUB_WORKSPACE/F10_launch.py" -Destination "$out/Backend/F10_launch.py"
+          if (-not (Test-Path "$out/Backend/F10_launch.py")) { throw 'Missing F10_launch.py' }
           @'
           $ErrorActionPreference = 'Stop'
           $qgc = Join-Path (Split-Path $PSScriptRoot -Parent) 'QGroundControl'
@@ -137,7 +139,7 @@ jobs:
           $out = "$env:RUNNER_TEMP/SAILWINT_MPC"
           $py = "$out/Python/python.exe"
           Set-Location "$out/Backend"
-          & $py -c "import sys,tkinter,numpy,pandas,matplotlib,pymavlink,psutil,httpx; import F10B_launch,F10B_interactive; print(sys.executable); print(tkinter.Tcl().eval('info patchlevel'))"
+          & $py -c "import sys,tkinter,numpy,pandas,matplotlib,pymavlink,psutil,httpx; import F10B_launch,F10B_interactive; from F10_launch import fetch; assert callable(fetch); print(sys.executable); print(tkinter.Tcl().eval('info patchlevel'))"
           if ($LASTEXITCODE) { throw 'Runtime import failed' }
           $qgcExe = @(Get-ChildItem "$out/QGroundControl" -Recurse -File -Filter QGroundControl.exe)
           if ($qgcExe.Count -ne 1) { throw 'QGC startup check: executable missing or ambiguous' }
