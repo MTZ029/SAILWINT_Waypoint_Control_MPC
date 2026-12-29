@@ -1,0 +1,104 @@
+name: SAILWINT Windows QGC build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: sailwint-windows-qgc
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Checkout pinned upstream QGC
+        uses: actions/checkout@v7
+        with:
+          repository: mavlink/qgroundcontrol
+          ref: 4568b585648e8c6065cca6c650b52731c1d3baa3
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Checkout SAILWINT deployment
+        uses: actions/checkout@v7
+        with:
+          path: sailwint-backend
+          persist-credentials: false
+      - name: Reconstruct exact customized source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $backend = Join-Path $env:GITHUB_WORKSPACE 'sailwint-backend'
+          $manifest = Get-Content "$backend/deployment/qgc/manifest.json" -Raw | ConvertFrom-Json
+          $patch = Join-Path $env:RUNNER_TEMP 'sailwint-qgc.patch'
+          python -c "import subprocess,sys,pathlib; pathlib.Path(sys.argv[2]).write_bytes(subprocess.check_output(['git','-C',sys.argv[1],'show','HEAD:deployment/qgc/sailwint-qgc.patch']))" $backend $patch
+          if ($LASTEXITCODE) { throw 'Patch extraction failed' }
+          if ((Get-FileHash $patch -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.patch_sha256) { throw 'Patch checksum mismatch' }
+          if ((git rev-parse HEAD) -ne $manifest.upstream_commit) { throw 'Wrong upstream commit' }
+          git apply --index --check $patch
+          if ($LASTEXITCODE) { throw 'Patch check failed' }
+          git apply --index $patch
+          if ($LASTEXITCODE) { throw 'Patch application failed' }
+          if ((git write-tree) -ne $manifest.customized_tree) { throw 'Tree mismatch' }
+          Remove-Item -LiteralPath $backend -Recurse -Force
+          Write-Host 'Exact customized source verified'
+          Get-PSDrive -PSProvider FileSystem
+      - name: Build setup
+        uses: ./.github/actions/build-setup
+        with:
+          qt-host: windows
+          qt-arch: win64_msvc2022_64
+          qt-version: '6.11.1'
+          aqt-source: 'git+https://github.com/miurahr/aqtinstall.git@8d961e61720b3c06583517fbc68d57ec0a4e9f95'
+          build-type: Release
+          save-cache: 'false'
+      - name: Configure
+        uses: ./.github/actions/cmake-configure
+        with:
+          build-dir: ${{ runner.temp }}/build
+          build-type: Release
+          extra-args: -DQGC_ENABLE_GST_VIDEOSTREAMING=ON -DQGC_BUILD_INSTALLER=ON
+      - name: Resolve GStreamer
+        id: gst
+        shell: bash
+        run: |
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/cmake_helper.py" cache-var --build-dir "${RUNNER_TEMP}/build" --name GStreamer_ROOT_DIR --required --output-key gst_root
+      - name: Add GStreamer to PATH
+        shell: bash
+        env:
+          GST_ROOT: ${{ steps.gst.outputs.gst_root }}
+        run: echo "${GST_ROOT}/bin" >> "$GITHUB_PATH"
+      - name: Compile
+        uses: ./.github/actions/cmake-build
+        with:
+          build-dir: ${{ runner.temp }}/build
+          build-type: Release
+          parallel-jobs: '2'
+      - name: Verify executable
+        uses: ./.github/actions/verify-executable
+        with:
+          binary-path: ${{ runner.temp }}/build/Release/QGroundControl.exe
+          type: exe
+          build-dir: ${{ runner.temp }}/build
+      - name: Create installer
+        uses: ./.github/actions/cmake-install
+        with:
+          build-dir: ${{ runner.temp }}/build
+          build-type: Release
+      - name: Collect installer and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/sailwint-artifact"
+          $files = @(Get-ChildItem "$env:RUNNER_TEMP/build" -File -Filter '*installer*.exe')
+          if ($files.Count -ne 1) { throw "Expected one installer, found $($files.Count)" }
+          Copy-Item $files[0].FullName "$out/SAILWINT-QGC-installer.exe"
+          $hash = (Get-FileHash "$out/SAILWINT-QGC-installer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  SAILWINT-QGC-installer.exe" | Set-Content "$out/SHA256SUMS.txt" -Encoding ascii
+      - name: Upload candidate installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: sailwint-qgc-windows-x64-candidate
+          path: ${{ runner.temp }}/sailwint-artifact/
+          if-no-files-found: error
+          retention-days: 7

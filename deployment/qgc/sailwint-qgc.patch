@@ -1,0 +1,1129 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 874424016a9db4e47fc99c4b4ca93bd590aa1ad2..5c3d3b2e00e831a4a2cb3d906833b4308d5358a3 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -136,7 +136,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
+         AutoPilotPluginsCommonModule
+         FactControlsModule
+         FirstRunPromptDialogsModule
+-        FlyViewModule
++        "$<LINK_LIBRARY:WHOLE_ARCHIVE,FlyViewModule>"
+         FlightMapModule
+         PlanViewModule
+         QGroundControlControlsModule
+diff --git a/src/FlightMap/CMakeLists.txt b/src/FlightMap/CMakeLists.txt
+index 9d537719772a50b2375dc879e260b7ac2f4ec809..9bc9d71a2d7dc42153d071a591026ddcb8260c3e 100644
+--- a/src/FlightMap/CMakeLists.txt
++++ b/src/FlightMap/CMakeLists.txt
+@@ -38,6 +38,7 @@ qt_add_qml_module(FlightMapModule
+         Widgets/QGCCompassWidget.qml
+         Widgets/QGCPitchIndicator.qml
+         Widgets/VerticalCompassAttitude.qml
++        Widgets/SAILWINTDashboard.qml
+         FlightMap.qml
+         MapScale.qml
+     NO_PLUGIN
+@@ -96,6 +97,7 @@ qt_add_resources(${CMAKE_PROJECT_NAME} flightmap_qmlimages
+         "${CMAKE_SOURCE_DIR}/src/FlightMap/Images/sub.png"
+         "${CMAKE_SOURCE_DIR}/src/FlightMap/Images/vehicleArrowOpaque.svg"
+         "${CMAKE_SOURCE_DIR}/src/FlightMap/Images/vehicleArrowOutline.svg"
++        "${CMAKE_SOURCE_DIR}/src/FlightMap/Images/sailwint_boat.svg"
+         "${CMAKE_SOURCE_DIR}/src/FlightMap/Images/ZoomMinus.svg"
+         "${CMAKE_SOURCE_DIR}/src/FlightMap/Images/ZoomPlus.svg"
+ )
+diff --git a/src/FlightMap/FlightMap.qml b/src/FlightMap/FlightMap.qml
+index 0c44d3ede842d84b876ccce865fff7891621d986..076bf1da4082a9c121eb5c4a4f0c7b572ff5016f 100644
+--- a/src/FlightMap/FlightMap.qml
++++ b/src/FlightMap/FlightMap.qml
+@@ -267,4 +267,32 @@ Map {
+             }
+         }
+     }
++// SAILWINT - OpenSeaMap nautical overlay
++Map {
++    id: nauticalOverlay
++
++    anchors.fill: parent
++    z: 10
++
++    plugin: Plugin {
++    name: "QGroundControl"
++}
++
++    activeMapType: {
++    for (var i = 0; i < supportedMapTypes.length; i++) {
++        if (supportedMapTypes[i].name === "OpenSeaMap Seamarks") {
++            return supportedMapTypes[i]
++        }
++    }
++    return supportedMapTypes[0]
++    }
++
++    center: _map.center
++    zoomLevel: _map.zoomLevel
++    bearing: _map.bearing
++
++    color: "transparent"
++
++    enabled: true
++}
+ } // Map
+diff --git a/src/FlightMap/Images/sailwint_boat.svg b/src/FlightMap/Images/sailwint_boat.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..7687c97e66eb67248893a3f7fc1183d99738271f
+--- /dev/null
++++ b/src/FlightMap/Images/sailwint_boat.svg
+@@ -0,0 +1,28 @@
++
++<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
++
++  <!-- White outline for visibility on satellite maps -->
++  <path d="M64 8
++       C52 25 39 50 37 78
++       L42 112
++       Q64 122 86 112
++       L91 78
++       C89 50 76 25 64 8 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="7" stroke-linejoin="round"></path>
++
++  <!-- Navy hull -->
++  <path d="M64 13
++       C54 31 44 54 43 78
++       L47 107
++       Q64 115 81 107
++       L85 78
++       C84 54 74 31 64 13 Z" fill="#123A52"></path>
++
++  <!-- Deck -->
++  <path d="M64 34
++       L52 77
++       L76 77 Z" fill="#41B8D5"></path>
++
++  <!-- Center line -->
++  <path d="M64 36 L64 102" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"></path>
++
++</svg>
+diff --git a/src/FlightMap/MapItems/VehicleMapItem.qml b/src/FlightMap/MapItems/VehicleMapItem.qml
+index 9b93844172956ee37aa75fdb6003a4bb6f926b2b..8d8148c62944fe7d678e09c03fb14b489ee9873e 100644
+--- a/src/FlightMap/MapItems/VehicleMapItem.qml
++++ b/src/FlightMap/MapItems/VehicleMapItem.qml
+@@ -90,19 +90,26 @@ MapQuickItem {
+             }
+         }
+ 
+-        Image {
+-            id:                 vehicleIcon
+-            source:             vehicle ? vehicle.vehicleImageOpaque : ""
+-            mipmap:             true
+-            width:              _root.size
+-            sourceSize.width:   _root.size
+-            fillMode:           Image.PreserveAspectFit
++    Image {
++        id: vehicleIcon
++
++        source: "qrc:/qmlimages/sailwint_boat.svg"
++
++        mipmap: true
++        width: _root.size
++        height: _root.size
++
++        sourceSize.width: _root.size
++        sourceSize.height: _root.size
++
++        fillMode: Image.PreserveAspectFit
++
+             transform: Rotation {
+-                origin.x:       vehicleIcon.width  / 2
+-                origin.y:       vehicleIcon.height / 2
+-                angle:          isNaN(heading) ? 0 : heading
+-            }
++            origin.x: vehicleIcon.width / 2
++            origin.y: vehicleIcon.height / 2
++            angle: isNaN(heading) ? 0 : heading
+         }
++}
+ 
+         QGCMapLabel {
+             id:                         vehicleLabel
+diff --git a/src/FlightMap/Widgets/QGCAttitudeWidget.qml b/src/FlightMap/Widgets/QGCAttitudeWidget.qml
+index 70ba421107019824e547c68b4784cf1a3f6f1184..d71edff9c77508ba357e4b1c5151916cc0cee79f 100644
+--- a/src/FlightMap/Widgets/QGCAttitudeWidget.qml
++++ b/src/FlightMap/Widgets/QGCAttitudeWidget.qml
+@@ -12,8 +12,14 @@ Item {
+     property real size
+     property bool showHeading:  false
+ 
+-    property real _rollAngle:   vehicle ? vehicle.roll.rawValue  : 0
+-    property real _pitchAngle:  vehicle ? vehicle.pitch.rawValue : 0
++    property bool headingMode: false
++    property real _rollAngle: vehicle
++    ? (headingMode ? vehicle.heading.rawValue : vehicle.roll.rawValue)
++    : 0
++
++    property real _pitchAngle: vehicle && !headingMode
++    ? vehicle.pitch.rawValue
++    : 0
+ 
+     width:  size
+     height: size
+diff --git a/src/FlightMap/Widgets/QGCCompassWidget.qml b/src/FlightMap/Widgets/QGCCompassWidget.qml
+index cd8890b71cc9c2d388481fcd19ba3766d2b44bd6..8dabb2f99db1b8620f87a3b91c4c3a2277039bb3 100644
+--- a/src/FlightMap/Widgets/QGCCompassWidget.qml
++++ b/src/FlightMap/Widgets/QGCCompassWidget.qml
+@@ -1,3 +1,4 @@
++
+ import QtQuick
+ 
+ import QGroundControl
+@@ -17,17 +18,31 @@ Rectangle {
+     property var  vehicle:                      null
+     property bool usedByMultipleVehicleList:    false
+ 
++    // SAILWINT: Enable wind direction mode
++    property bool windMode: false
++
+     property real _defaultSize:                 usedByMultipleVehicleList ? ScreenTools.defaultFontPixelHeight * 3 : ScreenTools.defaultFontPixelHeight * 10
+     property real _sizeRatio:                   (usedByMultipleVehicleList || ScreenTools.isTinyScreen) ? (size / _defaultSize) * 0.5 : size / _defaultSize
+     property int  _fontSize:                    ScreenTools.defaultFontPointSize * _sizeRatio < 8 ? 8 : ScreenTools.defaultFontPointSize * _sizeRatio
+-    property real _heading:                     vehicle ? vehicle.heading.rawValue : 0
++
++    // SAILWINT: Convert WIND_COV direction to wind-from direction
++    property real _heading: windMode
++        ? (vehicle && vehicle.wind
++            ? (Number(vehicle.wind.direction.rawValue) + 180) % 360
++            : NaN)
++        : (vehicle ? vehicle.heading.rawValue : 0)
++
+     property real _headingToHome:               vehicle ? vehicle.headingToHome.rawValue : 0
+     property real _groundSpeed:                 vehicle ? vehicle.groundSpeed.rawValue : 0
+     property real _headingToNextWP:             vehicle ? vehicle.headingToNextWP.rawValue : 0
+     property real _courseOverGround:            vehicle ? vehicle.gps.courseOverGround.rawValue : 0
+     property var  _flyViewSettings:             QGroundControl.settingsManager.flyViewSettings
+-    property bool _showAdditionalIndicators:    _flyViewSettings.showAdditionalIndicatorsCompass.value && !usedByMultipleVehicleList
+-    property bool _lockNoseUpCompass:           _flyViewSettings.lockNoseUpCompass.value && !usedByMultipleVehicleList
++
++    // SAILWINT: Disable navigation indicators in wind mode
++    property bool _showAdditionalIndicators:    !windMode && _flyViewSettings.showAdditionalIndicatorsCompass.value && !usedByMultipleVehicleList
++
++    // SAILWINT: Keep North fixed at the top in wind mode
++    property bool _lockNoseUpCompass:           !windMode && _flyViewSettings.lockNoseUpCompass.value && !usedByMultipleVehicleList
+ 
+     function showCOG(){
+         if (_groundSpeed < 0.5) {
+@@ -58,7 +73,7 @@ Rectangle {
+     Item {
+         id:             rotationParent
+         anchors.fill:   parent
+-        rotation:           _lockNoseUpCompass ? -_heading : 0
++        rotation:       _lockNoseUpCompass ? -_heading : 0
+ 
+         CompassDial {
+             anchors.fill:   parent
+@@ -67,8 +82,9 @@ Rectangle {
+ 
+         CompassHeadingIndicator {
+             compassSize:    size
+-            heading:        _heading
++            heading:        windMode && isNaN(_heading) ? 0 : _heading
+             simplified:     usedByMultipleVehicleList
++            visible:        !windMode || !isNaN(_heading)
+         }
+ 
+         Image {
+@@ -122,9 +138,18 @@ Rectangle {
+     }
+ 
+     QGCLabel {
+-        anchors.horizontalCenter:   parent.horizontalCenter
+-        y:                          size * 0.74
+-        text:                       vehicle && !usedByMultipleVehicleList ? _heading.toFixed(0) + "°" : ""
+-        horizontalAlignment:        Text.AlignHCenter
++        anchors.horizontalCenter: parent.horizontalCenter
++        y: size * 0.74
++
++        // SAILWINT: Display wind direction or vessel heading
++        text: windMode
++            ? (isNaN(_heading)
++                ? "Wind: --"
++                : "Wind: " + (Math.round(_heading) % 360) + "\u00B0")
++            : (vehicle && !usedByMultipleVehicleList
++                ? _heading.toFixed(0) + "\u00B0"
++                : "")
++
++        horizontalAlignment: Text.AlignHCenter
+     }
+ }
+diff --git a/src/FlightMap/Widgets/SAILWINTDashboard.qml b/src/FlightMap/Widgets/SAILWINTDashboard.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a80dceba5198a460660c92ec12a192fe4837e5c
+--- /dev/null
++++ b/src/FlightMap/Widgets/SAILWINTDashboard.qml
+@@ -0,0 +1,217 @@
++
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++import QGroundControl.FlightMap
++
++Rectangle {
++    id: root
++
++    width: ScreenTools.defaultFontPixelHeight * 15
++    height: ScreenTools.defaultFontPixelHeight * 30
++    radius: 12
++    color: QGroundControl.globalPalette.window
++
++    property real extraInset: 0
++    property real extraValuesWidth: 0
++
++    property var vehicle: globals.activeVehicle
++    property var windData: vehicle ? vehicle.wind : null
++
++    property real windSpeed: windData
++        ? Number(windData.speed.rawValue) : NaN
++
++    // QGC WIND_COV gives the direction wind travels TOWARD.
++    // Convert to the meteorological direction wind comes FROM.
++    property real windFrom: windData
++        ? (Number(windData.direction.rawValue) + 180) % 360
++        : NaN
++
++    property real boatHeading: vehicle
++        ? Number(vehicle.heading.rawValue) : NaN
++
++    property real relativeWindAngle:
++        isNaN(windFrom) || isNaN(boatHeading)
++        ? NaN
++        : Math.abs((windFrom - boatHeading + 540) % 360 - 180)
++
++    property string sailingCourse: {
++        if (isNaN(relativeWindAngle))
++            return "--"
++        if (relativeWindAngle < 40)
++            return "Into the wind"
++        if (relativeWindAngle < 70)
++            return "Close-hauled"
++        if (relativeWindAngle < 120)
++            return "Beam reach"
++        if (relativeWindAngle < 160)
++            return "Broad reach"
++        return "Downwind"
++    }
++
++    Column {
++        anchors.centerIn: parent
++        spacing: ScreenTools.defaultFontPixelHeight * 0.7
++
++        // BOAT HEADING
++        Column {
++            spacing: 6
++            anchors.horizontalCenter: parent.horizontalCenter
++
++            QGCLabel {
++                text: "BOAT HEADING"
++                font.bold: true
++                anchors.horizontalCenter: parent.horizontalCenter
++            }
++
++            QGCCompassWidget {
++                size: ScreenTools.defaultFontPixelHeight * 9
++                vehicle: root.vehicle
++            }
++
++            QGCLabel {
++                anchors.horizontalCenter: parent.horizontalCenter
++                text: root.vehicle &&
++                      !isNaN(root.vehicle.groundSpeed.rawValue)
++                      ? "Ship speed: " +
++                        (root.vehicle.groundSpeed.rawValue * 3.6).toFixed(1) +
++                        " km/h"
++                      : "Ship speed: --"
++            }
++        }
++
++        // TRUE WIND
++        Column {
++            spacing: 6
++            anchors.horizontalCenter: parent.horizontalCenter
++
++            QGCLabel {
++                text: "TRUE WIND"
++                font.bold: true
++                anchors.horizontalCenter: parent.horizontalCenter
++            }
++
++            Rectangle {
++                id: windCompass
++                width: ScreenTools.defaultFontPixelHeight * 10
++                height: width
++                radius: width / 2
++                color: "#172B36"
++                border.color: "#8EC9DC"
++                border.width: 2
++
++                // Cardinal directions
++                Repeater {
++                    model: [
++                        { label: "N", x: 0.50, y: 0.08 },
++                        { label: "E", x: 0.91, y: 0.50 },
++                        { label: "S", x: 0.50, y: 0.91 },
++                        { label: "W", x: 0.09, y: 0.50 }
++                    ]
++
++                    delegate: Text {
++                        text: modelData.label
++                        color: "#FFFFFF"
++                        font.bold: true
++                        font.pixelSize: 14
++                        x: windCompass.width * modelData.x - width / 2
++                        y: windCompass.height * modelData.y - height / 2
++                    }
++                }
++
++                // Long red needle points toward wind source
++                Canvas {
++                    id: windNeedle
++                    width: parent.width * 0.65
++                    height: width
++                    anchors.centerIn: parent
++
++                    rotation: isNaN(root.windFrom)
++                              ? 0 : root.windFrom
++
++                    opacity: isNaN(root.windFrom) ? 0.25 : 1
++
++                    onPaint: {
++                        var ctx = getContext("2d")
++                        ctx.clearRect(0, 0, width, height)
++
++                        var cx = width / 2
++                        var cy = height / 2
++
++                        // Red arrow tip points north at 0 degrees
++                        ctx.beginPath()
++                        ctx.moveTo(cx, height * 0.06)
++                        ctx.lineTo(cx + 13, cy + 9)
++                        ctx.lineTo(cx, cy)
++                        ctx.lineTo(cx - 13, cy + 9)
++                        ctx.closePath()
++
++                        ctx.fillStyle = "#FF4747"
++                        ctx.fill()
++                        ctx.strokeStyle = "#FFFFFF"
++                        ctx.lineWidth = 1.5
++                        ctx.stroke()
++                    }
++
++                    Behavior on rotation {
++                        NumberAnimation {
++                            duration: 400
++                        }
++                    }
++                }
++
++                Rectangle {
++                    width: 9
++                    height: 9
++                    radius: 5
++                    color: "white"
++                    anchors.centerIn: parent
++                }
++            }
++
++            QGCLabel {
++                anchors.horizontalCenter: parent.horizontalCenter
++                font.bold: true
++                text: isNaN(root.windFrom)
++                      ? "Wind from: --"
++                      : "Wind from: " + root.windFrom.toFixed(0) + "°"
++            }
++
++            QGCLabel {
++                anchors.horizontalCenter: parent.horizontalCenter
++                text: isNaN(root.windSpeed)
++                      ? "Wind speed: --"
++                      : "Wind speed: " +
++                        (root.windSpeed * 3.6).toFixed(1) + " km/h"
++            }
++
++            // SAILING COURSE
++            Rectangle {
++                width: windCompass.width + 30
++                height: 52
++                radius: 8
++                color: "#304754"
++                anchors.horizontalCenter: parent.horizontalCenter
++
++                Column {
++                    anchors.centerIn: parent
++                    spacing: 3
++
++                    QGCLabel {
++                        text: "SAILING COURSE"
++                        font.bold: true
++                        anchors.horizontalCenter: parent.horizontalCenter
++                    }
++
++                    QGCLabel {
++                        text: root.sailingCourse
++                        color: "#80E5FF"
++                        font.bold: true
++                        anchors.horizontalCenter: parent.horizontalCenter
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/src/FlightMap/Widgets/VerticalCompassAttitude.qml b/src/FlightMap/Widgets/VerticalCompassAttitude.qml
+index 4077aa930fb71993e1542ebb9eb15034b8694204..4fe314e3f55020af541ba609145f80abf94b2472 100644
+--- a/src/FlightMap/Widgets/VerticalCompassAttitude.qml
++++ b/src/FlightMap/Widgets/VerticalCompassAttitude.qml
+@@ -1,3 +1,4 @@
++
+ import QtQuick
+ 
+ import QGroundControl
+@@ -22,6 +23,7 @@ Rectangle {
+         anchors.fill: parent
+     }
+ 
++    // SAILWINT: Upper instrument displays vessel heading
+     QGCAttitudeWidget {
+         id:                         attitude
+         anchors.horizontalCenter:   parent.horizontalCenter
+@@ -29,8 +31,13 @@ Rectangle {
+         anchors.top:                parent.top
+         size:                       _innerRadius * 2
+         vehicle:                    globals.activeVehicle
++
++        headingMode:                true
++        showHeading:                true
++        showPitch:                  false
+     }
+ 
++    // SAILWINT: Lower instrument displays API wind direction
+     QGCCompassWidget {
+         id:                         compass
+         anchors.horizontalCenter:   parent.horizontalCenter
+@@ -38,5 +45,7 @@ Rectangle {
+         anchors.top:                attitude.bottom
+         size:                       _innerRadius * 2
+         vehicle:                    globals.activeVehicle
++
++        windMode:                   true
+     }
+ }
+diff --git a/src/FlyView/CMakeLists.txt b/src/FlyView/CMakeLists.txt
+index 34feadeacad7a8f615c0e39079b43bfbeba0db53..6af66ec374c325e74245c9ed8ad2efd052fa486d 100644
+--- a/src/FlyView/CMakeLists.txt
++++ b/src/FlyView/CMakeLists.txt
+@@ -5,10 +5,20 @@
+ 
+ qt_add_library(FlyViewModule STATIC)
+ 
++target_link_libraries(FlyViewModule PRIVATE
++    Qt6::Network
++    Qt6::Positioning
++)
++
+ qt_add_qml_module(FlyViewModule
+     URI QGroundControl.FlyView
+     VERSION 1.0
+     RESOURCE_PREFIX /qml
++    SOURCES
++        MPCRouteReceiver.h
++        MPCRouteReceiver.cpp
++        MPCDiagnosticsReceiver.h
++        MPCDiagnosticsReceiver.cpp
+     QML_FILES
+         CustomGuidedActionsController.qml
+         DefaultChecklist.qml
+@@ -39,6 +49,7 @@ qt_add_qml_module(FlyViewModule
+         FlyViewTopRightPanel.qml
+         FlyViewVideo.qml
+         FlyViewWidgetLayer.qml
++        MPCDiagnosticsPanel.qml
+         GuidedActionConfirm.qml
+         GuidedActionLand.qml
+         GuidedActionPause.qml
+diff --git a/src/FlyView/FlyViewBottomRightRowLayout.qml b/src/FlyView/FlyViewBottomRightRowLayout.qml
+index a1bb370f386ad3b2f76745c040a932200d8c912f..6825e3f28680bd5815dd4af533f547d952dda10e 100644
+--- a/src/FlyView/FlyViewBottomRightRowLayout.qml
++++ b/src/FlyView/FlyViewBottomRightRowLayout.qml
+@@ -8,14 +8,8 @@ import QGroundControl.FlyView
+ RowLayout {
+     TelemetryValuesBar {
+         Layout.alignment:       Qt.AlignBottom
+-        extraWidth:             instrumentPanel.extraValuesWidth
++        extraWidth:             0
+         settingsGroup:          factValueGrid.telemetryBarSettingsGroup
+-        specificVehicleForCard: null // Tracks active vehicle
++        specificVehicleForCard: null
+     }
+-
+-    FlyViewInstrumentPanel {
+-        id:                 instrumentPanel
+-        Layout.alignment:   Qt.AlignBottom
+-        visible:            QGroundControl.corePlugin.options.flyView.showInstrumentPanel && _showSingleVehicleUI
+-    }
+-}
++}
+\ No newline at end of file
+diff --git a/src/FlyView/FlyViewMap.qml b/src/FlyView/FlyViewMap.qml
+index 23cf25dfa964b7cab698ee945a4440924a1f04a2..d50e6fd7fe12a7c568bd291dfb785a51f29224c7 100644
+--- a/src/FlyView/FlyViewMap.qml
++++ b/src/FlyView/FlyViewMap.qml
+@@ -235,6 +235,24 @@ FlightMap {
+         id: obstacleDistance
+         showText: !pipMode
+     }
++    // SAILWINT simulation-only MPC predicted route
++    MPCRouteReceiver {
++        id: mpcRouteReceiver
++    }
++
++    MapPolyline {
++        id:         mpcPredictedRoute
++        line.width: 4
++        line.color: "#00D9FF"
++        z:          QGroundControl.zOrderTrajectoryLines + 1
++
++        path: mpcRouteReceiver.route
++
++        visible: !pipMode &&
++                 mpcRouteReceiver.connected &&
++                 mpcRouteReceiver.status === "RUNNING" &&
++                 mpcRouteReceiver.route.length >= 2
++    }
+ 
+     // Add trajectory lines to the map
+     MapPolyline {
+diff --git a/src/FlyView/FlyViewWidgetLayer.qml b/src/FlyView/FlyViewWidgetLayer.qml
+index 955a2cc8c00fd8af42af1a85f28a7590696eb1f4..57903eb25aa82bca2517d7d05a7f9a52d7b83aee 100644
+--- a/src/FlyView/FlyViewWidgetLayer.qml
++++ b/src/FlyView/FlyViewWidgetLayer.qml
+@@ -75,7 +75,27 @@ Item {
+         property real rightEdgeTopInset:    width + _layoutMargin
+         property real rightEdgeCenterInset: rightEdgeTopInset
+     }
++    FlyViewInstrumentPanel {
++    id: sailwintPanel
+ 
++    anchors.left: parent.left
++    anchors.leftMargin: 8
++
++    anchors.bottom: parent.bottom
++    anchors.bottomMargin: _layoutMargin
++
++    z: QGroundControl.zOrderWidgets
++
++    visible: QGroundControl.corePlugin.options.flyView.showInstrumentPanel
++             && _showSingleVehicleUI
++}
++    MPCDiagnosticsPanel {
++        anchors.horizontalCenter: parent.horizontalCenter
++        anchors.top: parent.top
++        anchors.topMargin: 40
++        z: QGroundControl.zOrderWidgets
++        visible: !QGroundControl.videoManager.fullScreen
++    }
+     FlyViewBottomRightRowLayout {
+         id:                 bottomRightRowLayout
+         anchors.bottom:     parent.bottom
+diff --git a/src/FlyView/MPCDiagnosticsPanel.qml b/src/FlyView/MPCDiagnosticsPanel.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae49ee8970a166228127f8a122d6442eb06cfd73
+--- /dev/null
++++ b/src/FlyView/MPCDiagnosticsPanel.qml
+@@ -0,0 +1,41 @@
++import QtQuick
++import QtQuick.Controls
++import QtQuick.Layouts
++import QGroundControl.FlyView
++Rectangle {
++    id: panel
++    width: Math.min(350, parent.width * 0.45)
++    height: content.implicitHeight + 16
++    color: "#e6192533"
++    radius: 6
++    property bool expanded: false
++    MPCDiagnosticsReceiver { id: receiver }
++    property var diag: receiver.packet.diagnostics || ({})
++    property var state: diag.state || ({})
++    property var nav: diag.navigation || ({})
++    property var opt: diag.optimization || ({})
++    property var energy: opt.latest_energy_history || ({})
++    property var latency: opt.latest_latency_history || ({})
++    function fmt(v, digits) { return typeof v === "number" && isFinite(v) ? v.toFixed(digits) : "--" }
++    ColumnLayout {
++        id: content
++        anchors.left: parent.left
++        anchors.right: parent.right
++        anchors.top: parent.top
++        anchors.margins: 8
++        Button { Layout.fillWidth: true; text: "MPC SIM | " + receiver.status + (panel.expanded ? "  -" : "  +"); onClicked: panel.expanded = !panel.expanded }
++        Repeater {
++            model: panel.expanded ? [
++                "Horizon: " + panel.fmt(panel.latency.next_horizon_s, 2) + " s",
++                "Solver latency: " + panel.fmt(panel.latency.measured_latency_s, 3) + " s",
++                "Activations: " + panel.fmt(panel.state.route_activations, 0) + " | Rejections: " + panel.fmt(panel.state.energy_rejections, 0),
++                "Incumbent: " + panel.fmt(panel.energy.incumbent_final_energy_wh, 3) + " Wh",
++                "Candidate: " + panel.fmt(panel.energy.candidate_final_energy_wh, 3) + " Wh",
++                "Decision: " + (panel.energy.activation_reason || panel.energy.reason || "--"),
++                "Misses: " + panel.fmt(panel.nav.deadline_misses, 0) + " | Overruns: " + panel.fmt(panel.nav.overruns, 0),
++                "Forecast revision: " + panel.fmt(panel.state.forecast_revision, 0)
++            ] : []
++            delegate: Text { required property string modelData; text: modelData; color: "white"; Layout.fillWidth: true; wrapMode: Text.Wrap }
++        }
++    }
++}
+diff --git a/src/FlyView/MPCDiagnosticsReceiver.cpp b/src/FlyView/MPCDiagnosticsReceiver.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..028ac4c885c7ec08faeceeee617d37f9a63e57b6
+--- /dev/null
++++ b/src/FlyView/MPCDiagnosticsReceiver.cpp
+@@ -0,0 +1,38 @@
++#include "MPCDiagnosticsReceiver.h"
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkDatagram>
++#include <QHostAddress>
++#include <QDebug>
++MPCDiagnosticsReceiver::MPCDiagnosticsReceiver(QObject *parent) : QObject(parent) {
++    connect(&_socket, &QUdpSocket::readyRead, this, [this]() {
++        while (_socket.hasPendingDatagrams()) {
++            const auto d = _socket.receiveDatagram();
++            if (!d.isValid() || !d.senderAddress().isLoopback() || d.data().size() > 8192) continue;
++            const auto doc = QJsonDocument::fromJson(d.data());
++            if (!doc.isObject()) continue;
++            const auto o = doc.object();
++            if (o.value("type").toString() != QStringLiteral("SAILWINT_MPC_DIAGNOSTICS") || o.value("version").toInt() != 1 || !o.value("simulation_only").toBool()) continue;
++            const auto session = o.value("session_id").toString();
++            const auto seq = o.value("sequence").toInteger(-1);
++            const auto gen = o.value("generation").toInteger(-1);
++            const auto status = o.value("status").toString();
++            if (session.isEmpty() || seq < 0 || gen < 0 || status.isEmpty()) continue;
++            if (session == _session && (seq <= _sequence || gen < _generation)) continue;
++            if (_last.isValid() && _last.elapsed() <= 3000 && !_session.isEmpty() && session != _session) continue;
++            _session = session; _sequence = seq; _generation = gen;
++            _status = status; _packet = o.toVariantMap(); _last.start();
++            if (status == QStringLiteral("CLOSING")) { _packet.clear(); _last.invalidate(); }
++            emit changed();
++        }
++    });
++    connect(&_timer, &QTimer::timeout, this, [this]() {
++        if (_last.isValid() && _last.elapsed() > 3000) {
++            _packet.clear(); _status = QStringLiteral("DISCONNECTED"); _last.invalidate(); emit changed();
++        }
++    });
++    if (!_socket.bind(QHostAddress::LocalHost, 14561, QUdpSocket::DontShareAddress)) {
++        _status = QStringLiteral("BIND_ERROR"); qWarning() << "MPC diagnostics bind failed" << _socket.errorString();
++    }
++    _timer.start(500);
++}
+diff --git a/src/FlyView/MPCDiagnosticsReceiver.h b/src/FlyView/MPCDiagnosticsReceiver.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9af8136342c84b0787a5af07584a045ab9b4589
+--- /dev/null
++++ b/src/FlyView/MPCDiagnosticsReceiver.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <QObject>
++#include <QVariantMap>
++#include <QTimer>
++#include <QElapsedTimer>
++#include <QUdpSocket>
++#include <QtQmlIntegration/QtQmlIntegration>
++class MPCDiagnosticsReceiver : public QObject {
++    Q_OBJECT
++    QML_ELEMENT
++    Q_PROPERTY(QVariantMap packet READ packet NOTIFY changed)
++    Q_PROPERTY(QString status READ status NOTIFY changed)
++public:
++    explicit MPCDiagnosticsReceiver(QObject *parent = nullptr);
++    QVariantMap packet() const { return _packet; }
++    QString status() const { return _status; }
++signals:
++    void changed();
++private:
++    QUdpSocket _socket;
++    QTimer _timer;
++    QElapsedTimer _last;
++    QVariantMap _packet;
++    QString _status = QStringLiteral("DISCONNECTED");
++    QString _session;
++    qint64 _sequence = -1;
++    qint64 _generation = -1;
++};
+diff --git a/src/FlyView/MPCRouteReceiver.cpp b/src/FlyView/MPCRouteReceiver.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc46327471e791ba2aa956fcfb75c3600e452c99
+--- /dev/null
++++ b/src/FlyView/MPCRouteReceiver.cpp
+@@ -0,0 +1,246 @@
++#include "MPCRouteReceiver.h"
++
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QJsonArray>
++#include <QtCore/QDebug>
++#include <QtNetwork/QHostAddress>
++#include <QtNetwork/QNetworkDatagram>
++#include <QtPositioning/QGeoCoordinate>
++
++#include <cmath>
++
++MPCRouteReceiver::MPCRouteReceiver(QObject *parent)
++    : QObject(parent)
++{
++    connect(
++        &_socket,
++        &QUdpSocket::readyRead,
++        this,
++        &MPCRouteReceiver::_readDatagrams
++    );
++
++    connect(
++        &_timeoutTimer,
++        &QTimer::timeout,
++        this,
++        &MPCRouteReceiver::_checkTimeout
++    );
++
++    const bool bound = _socket.bind(
++        QHostAddress::LocalHost,
++        kPort,
++        QUdpSocket::DontShareAddress
++    );
++
++    if (bound) {
++        qInfo() << "SAILWINT MPC receiver listening on"
++                << kPort;
++    } else {
++        qWarning() << "SAILWINT MPC receiver bind failed:"
++                   << _socket.errorString();
++
++        _setStatus(QStringLiteral("BIND_ERROR"));
++    }
++
++    _timeoutTimer.start(1000);
++}
++
++void MPCRouteReceiver::_readDatagrams()
++{
++    while (_socket.hasPendingDatagrams()) {
++
++        const QNetworkDatagram datagram =
++            _socket.receiveDatagram();
++
++        if (!datagram.isValid()) {
++            continue;
++        }
++
++        if (!datagram.senderAddress().isLoopback()) {
++            continue;
++        }
++
++        const QByteArray payload = datagram.data();
++
++        if (payload.isEmpty() ||
++            payload.size() > kMaxPacketSize) {
++            continue;
++        }
++
++        QJsonParseError error;
++
++        const QJsonDocument document =
++            QJsonDocument::fromJson(payload, &error);
++
++        if (error.error != QJsonParseError::NoError ||
++            !document.isObject()) {
++            continue;
++        }
++
++        const QJsonObject message = document.object();
++
++        if (message.value("type").toString() !=
++            QStringLiteral("SAILWINT_MPC_ROUTE")) {
++            continue;
++        }
++
++        if (message.value("version").toInt() != 1) {
++            continue;
++        }
++
++        if (!message.value("simulation_only").toBool()) {
++            continue;
++        }
++
++        const QString session =
++            message.value("session_id").toString();
++
++        const qint64 sequence =
++            message.value("sequence").toInteger(-1);
++
++        if (session.isEmpty() || sequence < 0) {
++            continue;
++        }
++
++        if (session == _sessionId &&
++            sequence <= _lastSequence) {
++            continue;
++        }
++
++        const QString status =
++            message.value("status").toString();
++
++        if (status != QStringLiteral("IDLE") &&
++            status != QStringLiteral("RUNNING") &&
++            status != QStringLiteral("PAUSED") &&
++            status != QStringLiteral("SUCCESS") &&
++            status != QStringLiteral("FAILED") &&
++            status != QStringLiteral("PREPARING") &&
++            status != QStringLiteral("READY") &&
++            status != QStringLiteral("STARTING") &&
++            status != QStringLiteral("REPLACING") &&
++            status != QStringLiteral("ABORTED")) {
++            continue;
++        }
++
++        if (!message.value("route").isArray()) {
++            continue;
++        }
++
++        const QJsonArray points =
++            message.value("route").toArray();
++
++        QVariantList newRoute;
++
++        bool validRoute = true;
++
++        for (const QJsonValue &value : points) {
++
++            if (!value.isObject()) {
++                validRoute = false;
++                break;
++            }
++
++            const QJsonObject point = value.toObject();
++
++            if (!point.value("latitude").isDouble() ||
++                !point.value("longitude").isDouble()) {
++                validRoute = false;
++                break;
++            }
++
++            const double latitude =
++                point.value("latitude").toDouble();
++
++            const double longitude =
++                point.value("longitude").toDouble();
++
++            if (!std::isfinite(latitude) ||
++                !std::isfinite(longitude) ||
++                latitude < -90.0 ||
++                latitude > 90.0 ||
++                longitude < -180.0 ||
++                longitude > 180.0) {
++
++                validRoute = false;
++                break;
++            }
++
++            const QGeoCoordinate coordinate(
++                latitude,
++                longitude
++            );
++
++            if (!coordinate.isValid()) {
++                validRoute = false;
++                break;
++            }
++
++            newRoute.append(
++                QVariant::fromValue(coordinate)
++            );
++        }
++
++        if (!validRoute) {
++            continue;
++        }
++
++        if (status != QStringLiteral("RUNNING") &&
++            status != QStringLiteral("PAUSED")) {
++            newRoute.clear();
++        }
++
++        _sessionId = session;
++        _lastSequence = sequence;
++
++        _lastPacket.start();
++
++        _setConnected(true);
++        _setStatus(status);
++        _setRoute(newRoute);
++    }
++}
++
++void MPCRouteReceiver::_checkTimeout()
++{
++    if (_connected &&
++        _lastPacket.isValid() &&
++        _lastPacket.elapsed() > kTimeoutMs) {
++
++        _setRoute(QVariantList{});
++        _setStatus(QStringLiteral("DISCONNECTED"));
++        _setConnected(false);
++
++        _sessionId.clear();
++        _lastSequence = -1;
++
++        qInfo() << "SAILWINT MPC route timed out";
++    }
++}
++
++void MPCRouteReceiver::_setRoute(
++    const QVariantList &route)
++{
++    if (_route != route) {
++        _route = route;
++        emit routeChanged();
++    }
++}
++
++void MPCRouteReceiver::_setStatus(
++    const QString &status)
++{
++    if (_status != status) {
++        _status = status;
++        emit statusChanged();
++    }
++}
++
++void MPCRouteReceiver::_setConnected(bool connected)
++{
++    if (_connected != connected) {
++        _connected = connected;
++        emit connectedChanged();
++    }
++}
+diff --git a/src/FlyView/MPCRouteReceiver.h b/src/FlyView/MPCRouteReceiver.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec9185c8a6218f2a2cc8a694ae08f78aa494896e
+--- /dev/null
++++ b/src/FlyView/MPCRouteReceiver.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include <QtCore/QObject>
++#include <QtCore/QVariantList>
++#include <QtCore/QString>
++#include <QtCore/QTimer>
++#include <QtCore/QElapsedTimer>
++#include <QtNetwork/QUdpSocket>
++#include <QtQmlIntegration/QtQmlIntegration>
++
++class MPCRouteReceiver : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(QVariantList route READ route NOTIFY routeChanged)
++    Q_PROPERTY(QString status READ status NOTIFY statusChanged)
++    Q_PROPERTY(bool connected READ connected NOTIFY connectedChanged)
++
++public:
++    explicit MPCRouteReceiver(QObject *parent = nullptr);
++
++    QVariantList route() const { return _route; }
++    QString status() const { return _status; }
++    bool connected() const { return _connected; }
++
++signals:
++    void routeChanged();
++    void statusChanged();
++    void connectedChanged();
++
++private slots:
++    void _readDatagrams();
++    void _checkTimeout();
++
++private:
++    void _setRoute(const QVariantList &route);
++    void _setStatus(const QString &status);
++    void _setConnected(bool connected);
++
++    QUdpSocket _socket;
++    QTimer _timeoutTimer;
++    QElapsedTimer _lastPacket;
++
++    QVariantList _route;
++    QString _status = QStringLiteral("IDLE");
++    QString _sessionId;
++
++    qint64 _lastSequence = -1;
++    bool _connected = false;
++
++    static constexpr quint16 kPort = 14560;
++    static constexpr int kTimeoutMs = 5000;
++    static constexpr int kMaxPacketSize = 8192;
++};
+diff --git a/src/QtLocationPlugin/Providers/GenericMapProvider.h b/src/QtLocationPlugin/Providers/GenericMapProvider.h
+index 86004c17e7d671cf27bbbcc9e6803d79a1cd9328..ee454fd18f037b50175486feba0f9b9bbd880612 100644
+--- a/src/QtLocationPlugin/Providers/GenericMapProvider.h
++++ b/src/QtLocationPlugin/Providers/GenericMapProvider.h
+@@ -137,6 +137,26 @@ class OpenStreetMapProvider : public MapProvider
+     const QString _mapUrl = QStringLiteral("http://tile.openstreetmap.org/%1/%2/%3.png");
+ };
+ 
++class OpenSeaMapProvider : public MapProvider
++{
++public:
++    OpenSeaMapProvider()
++        : MapProvider(
++            QStringLiteral("OpenSeaMap Seamarks"),
++            QStringLiteral("https://www.openseamap.org"),
++            QStringLiteral("png"),
++            QGC_AVERAGE_TILE_SIZE,
++            MapProvider::CustomMap) {}
++
++private:
++    QString _getURL(int x, int y, int zoom) const final
++    {
++        return QStringLiteral(
++            "https://tiles.openseamap.org/seamark/%1/%2/%3.png"
++        ).arg(zoom).arg(x).arg(y);
++    }
++};
++
+ class StatkartMapProvider : public MapProvider
+ {
+ protected:
+diff --git a/src/QtLocationPlugin/QGCMapUrlEngine.cpp b/src/QtLocationPlugin/QGCMapUrlEngine.cpp
+index 455594bf84fa40847749941162ce0efa68b9f877..d318aee48a562c2670ecc3e538fc87b152585b4d 100644
+--- a/src/QtLocationPlugin/QGCMapUrlEngine.cpp
++++ b/src/QtLocationPlugin/QGCMapUrlEngine.cpp
+@@ -65,6 +65,7 @@ const QList<SharedMapProvider> UrlFactory::_providers = {
+     std::make_shared<LINZBasemapMapProvider>(),
+ 
+     std::make_shared<OpenStreetMapProvider>(),
++    std::make_shared<OpenSeaMapProvider>(),
+ 
+     std::make_shared<OpenAIPMapProvider>(),
+ 
+diff --git a/src/Settings/FlyView.SettingsGroup.json b/src/Settings/FlyView.SettingsGroup.json
+index a75d90afc60d2c6902ca93410a1bd7155d02029b..7c6c3491f4e3087d6837631a6b7101de6885d666 100644
+--- a/src/Settings/FlyView.SettingsGroup.json
++++ b/src/Settings/FlyView.SettingsGroup.json
+@@ -107,8 +107,8 @@
+             "name": "instrumentQmlFile2",
+             "shortDesc": "Select the instrument panel display style for the Fly view.",
+             "type": "string",
+-            "enumStrings": "Integrated Compass & Attitude,Horizontal Compass & Attitude,Large Vertical",
+-            "enumValues": "qrc:/qml/QGroundControl/FlightMap/Widgets/IntegratedCompassAttitude.qml,qrc:/qml/QGroundControl/FlightMap/Widgets/HorizontalCompassAttitude.qml,qrc:/qml/QGroundControl/FlightMap/Widgets/VerticalCompassAttitude.qml",
++            "enumStrings": "Integrated Compass & Attitude,Horizontal Compass & Attitude,Large Vertical,SAILWINT Dashboard",
++            "enumValues": "qrc:/qml/QGroundControl/FlightMap/Widgets/IntegratedCompassAttitude.qml,qrc:/qml/QGroundControl/FlightMap/Widgets/HorizontalCompassAttitude.qml,qrc:/qml/QGroundControl/FlightMap/Widgets/VerticalCompassAttitude.qml,qrc:/qml/QGroundControl/FlightMap/Widgets/SAILWINTDashboard.qml",
+             "default": "qrc:/qml/QGroundControl/FlightMap/Widgets/IntegratedCompassAttitude.qml",
+             "label": "Qml file for instrument panel",
+             "keywords": "instrument,hud"

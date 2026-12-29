@@ -1,0 +1,17 @@
+{
+  "upstream_repository": "https://github.com/mavlink/qgroundcontrol.git",
+  "upstream_version": "v5.1.4",
+  "upstream_commit": "4568b585648e8c6065cca6c650b52731c1d3baa3",
+  "customized_commit": "562b4b183b439553b3c189726886eb87a0a82011",
+  "customized_tree": "0d048b9c1ec5041fdcb74de972b9643b8f4590e4",
+  "customization_commits": [
+    "666eab6431b2da2a9c46bac3328ad0fe16d08580",
+    "027600e538aabfecfd1f7acdf87c6615d7a4af02",
+    "9fedb3bf35697e0fd780d29a1953b6c14bfb9dc4",
+    "562b4b183b439553b3c189726886eb87a0a82011"
+  ],
+  "patch_sha256": "5310cfae7045f975a993f32658e78f2b1ff55e460781affb489546c524dd72b0",
+  "patch_bytes": 39771,
+  "reconstruction_verified": true,
+  "simulation_only": true
+}
